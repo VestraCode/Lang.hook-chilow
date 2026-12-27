@@ -496,16 +496,26 @@ namespace {
         ca.pin = (uintptr_t (*)(void*, bool))sym("il2cpp_gchandle_new");
         ca.unpin = (void (*)(uintptr_t))sym("il2cpp_gchandle_free");
         chamsTarget = (void* (*)(uintptr_t))sym("il2cpp_gchandle_get_target");
-        if (!getMethods || !methodName || !paramCount || !paramType || !typeName || !classType || !typeObject ||
-            !ca.newObject || !ca.newArray || !ca.newString || !ca.pin || !ca.unpin || !chamsTarget) return;
 
-        // overload picked by the type of its first parameter
-        auto pick = [&](void* k, const char* name, uint32_t count, const char* first) -> void* {
+        ca.missing[0] = 0;
+        auto need = [&](bool ok, const char* what) {
+            size_t n = strlen(ca.missing);
+            if (!ok) snprintf(ca.missing + n, sizeof(ca.missing) - n, "%s ", what);
+        };
+        need(getMethods && methodName && paramCount && paramType && typeName && classType && typeObject, "reflection");
+        need(ca.newObject && ca.newArray && ca.newString, "alloc");
+        need(ca.pin && ca.unpin && chamsTarget, "gchandle");
+        if (ca.missing[0]) return;
+
+        // by name and parameter count, optionally by the type of the first parameter
+        auto pick = [&](void* k, const char* name, uint32_t count, const char* first = nullptr) -> void* {
             void* it = nullptr;
-            while (k)
-                if (void* m = getMethods(k, &it)) {
-                    if (!strcmp(methodName(m), name) && paramCount(m) == count && strstr(typeName(paramType(m, 0)), first)) return m;
-                } else break;
+            while (k) {
+                void* m = getMethods(k, &it);
+                if (!m) break;
+                if (!strcmp(methodName(m), name) && paramCount(m) == count &&
+                    (!first || strstr(typeName(paramType(m, 0)), first))) return m;
+            }
             return nullptr;
         };
         void* material = klass("Material");
@@ -514,21 +524,47 @@ namespace {
         void* skinned = klass("SkinnedMeshRenderer");
         void* mesh = klass("MeshRenderer");
         void* component = klass("Component");
+        void* gameObject = klass("GameObject");
         void* object = klass("Object");
-        if (!material || !shader || !renderer || !skinned || !mesh || !component || !object) return;
+        need(material, "Material");
+        need(shader, "Shader");
+        need(renderer, "Renderer");
+        need(skinned && mesh, "MeshRenderers");
+        need(component, "Component");
+        if (ca.missing[0]) return;
+
         ca.materialClass = material;
         ca.skinnedType = typeObject(classType(skinned));
         ca.meshType = typeObject(classType(mesh));
-        ca.find = method(shader, "Find", 1);
+        ca.find = pick(shader, "Find", 1);
+        ca.propertyId = pick(shader, "PropertyToID", 1);
         ca.ctor = pick(material, ".ctor", 1, "Shader");
+        ca.createWithShader = pick(material, "CreateWithShader", 2);
         ca.setColor = pick(material, "SetColor", 2, "String");
+        ca.setColorId = pick(material, "SetColorImpl", 2);
         ca.setInt = pick(material, "SetInt", 2, "String");
-        ca.getShared = method(renderer, "get_sharedMaterials", 0);
-        ca.setShared = method(renderer, "set_sharedMaterials", 1);
+        ca.setFloat = pick(material, "SetFloat", 2, "String");
+        ca.setFloatId = pick(material, "SetFloatImpl", 2);
+        ca.getShared = pick(renderer, "get_sharedMaterials", 0);
+        if (!ca.getShared) ca.getShared = pick(renderer, "GetSharedMaterialArray", 0);
+        ca.setShared = pick(renderer, "set_sharedMaterials", 1);
+        if (!ca.setShared) ca.setShared = pick(renderer, "SetMaterialArray", 1);
+        ca.setArray = pick(renderer, "SetMaterialArray", 2);
         ca.getChildren = pick(component, "GetComponentsInChildren", 1, "System.Type");
-        ca.destroy = method(object, "Destroy", 1);
-        ca.setFlags = method(object, "set_hideFlags", 1);
-        ca.ready = ca.find && ca.ctor && ca.setColor && ca.setInt && ca.getShared && ca.setShared && ca.getChildren && ca.destroy;
+        ca.getChildren2 = pick(component, "GetComponentsInChildren", 2, "System.Type");
+        ca.gameObject = pick(component, "get_gameObject", 0);
+        ca.componentsInternal = pick(gameObject, "GetComponentsInternal", 6);
+        ca.destroy = pick(object, "Destroy", 1);
+        ca.setFlags = pick(object, "set_hideFlags", 1);
+
+        need(ca.find, "Shader.Find");
+        need(ca.ctor || ca.createWithShader, "Material.ctor");
+        need(ca.setColor || (ca.setColorId && ca.propertyId), "SetColor");
+        need(ca.setInt || ca.setFloat || (ca.setFloatId && ca.propertyId), "SetFloat");
+        need(ca.getShared, "getMaterials");
+        need(ca.setShared || ca.setArray, "setMaterials");
+        need(ca.getChildren || ca.getChildren2 || (ca.gameObject && ca.componentsInternal), "GetComponents");
+        ca.ready = !ca.missing[0];
     }
 
     void (*old_Input)(void*, void*, float, float, void*);
@@ -705,7 +741,8 @@ namespace Esp {
     }
 
     void ChamsDebug(char* out, int size) {
-        snprintf(out, size, "chams %s, renderers %zu, errors %d", ca.ready ? "ok" : "off", painted.size(), chamsErrors);
+        if (!ca.ready) snprintf(out, size, "chams off, missing: %s", ca.missing);
+        else snprintf(out, size, "chams ok, renderers %zu, errors %d", painted.size(), chamsErrors);
     }
 
     std::vector<Bot> Snapshot() {
@@ -863,7 +900,7 @@ namespace Esp {
         } else Trace("install: bot aim rva mismatch");
         ChamsInstall(sym, klass, method, (void* (*)(void*))sym("il2cpp_class_get_type"),
                      (void* (*)(void*))sym("il2cpp_type_get_object"));
-        Trace(ca.ready ? "install: chams ok" : "install: chams methods missing");
+        Trace(ca.ready ? "install: chams ok" : ca.missing);
         void* mover = klass("bbb");                      // FILL: its namespace in spaces[] if the menu says "strafe off"
         void* air = mover ? method(mover, "ovv", 4) : nullptr;
         if (air && movementSize && mRight && mForward) {
