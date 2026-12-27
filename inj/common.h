@@ -6,7 +6,7 @@ struct Settings {
     bool esp = true, box = true, skeleton = true, lines = false, distance = true;
     bool silent = false, showFov = true, teamCheck = true;
     int aimBone = 0;                                // 0 head, 1 neck, 2 body
-    bool infAmmo = false, noRecoil = false, bhop = false, airJump = false;
+    bool noRecoil = false, bhop = false;
     bool swapJumpFlag = false;
     float bhopSpeed = 10.0f;
     bool thirdPerson = false, antiAim = false;
