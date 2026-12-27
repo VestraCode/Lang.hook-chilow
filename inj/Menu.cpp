@@ -35,7 +35,7 @@ namespace {
     void Load() {
         if (FILE* f = fopen(ConfigPath(), "rb")) {
             Settings s;
-            if (fread(&s, sizeof(s), 1, f) == 1) { if (s.aimBone < 0 || s.aimBone > 2) s.aimBone = 0; s.thirdPerson = false; if (s.tpsMethod < 0 || s.tpsMethod > 3) s.tpsMethod = 0; cfg = s; }
+            if (fread(&s, sizeof(s), 1, f) == 1) { if (s.aimBone < 0 || s.aimBone > 2) s.aimBone = 0; s.thirdPerson = false; if (s.aaMode < 0 || s.aaMode > 2) s.aaMode = 0; cfg = s; }
             fclose(f);
         }
     }
@@ -122,9 +122,18 @@ void Menu::Draw(float w, float h) {
         }
         if (ImGui::BeginTabItem("view")) {
             ImGui::Checkbox("third person", &cfg.thirdPerson);
-            ImGui::Combo("tps method", &cfg.tpsMethod, "obz/oca\0ocd/oce\0occ(bool)\0oci(bool)\0");
+            ImGui::SliderFloat("distance##tps", &cfg.tpsDistance, 1.0f, 8.0f);
+            ImGui::Checkbox("wall check", &cfg.tpsWalls);
+            ImGui::Separator();
             ImGui::Checkbox("anti aim", &cfg.antiAim);
-            ImGui::Combo("mode", &cfg.aaMode, "backwards\0jitter\0spin\0");
+            ImGui::Combo("mode", &cfg.aaMode, "static\0jitter\0spin\0");
+            ImGui::SliderFloat("yaw", &cfg.aaAngle, -180.0f, 180.0f, "%.0f");
+            ImGui::SliderFloat("lean", &cfg.aaPitch, -89.0f, 89.0f, "%.0f");
+            ImGui::SliderFloat("spin speed", &cfg.aaSpin, 90.0f, 1440.0f, "%.0f");
+            ImGui::Checkbox("show on model (tps)", &cfg.aaVisual);
+            char view[96];
+            Esp::ViewDebug(view, sizeof(view));
+            ImGui::TextUnformatted(view);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("config")) {
