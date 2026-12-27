@@ -8,7 +8,9 @@ struct Settings {
     int aimBone = 0;                                // 0 head, 1 neck, 2 body
     bool infAmmo = false, noRecoil = false, bhop = false, airJump = false;
     bool swapJumpFlag = false;
-    float bhopSpeed = 1.3f;
+    float bhopSpeed = 10.0f;
+    bool thirdPerson = false, antiAim = false;
+    int tpsMethod = 0, aaMode = 0;                  // aa: 0 backwards, 1 jitter, 2 spin
     float jumpSpeed = 4.5f, gravity = 14.0f;
     float fov = 0.20f;                              // radius as a fraction of screen height
     float color[3] = { 0.55f, 0.35f, 1.0f };
