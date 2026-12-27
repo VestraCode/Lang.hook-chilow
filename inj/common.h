@@ -17,6 +17,10 @@ struct Settings {
     float jumpSpeed = 4.5f, gravity = 14.0f;
     bool noSpread = false, infAmmo = false, airStrafe = false, tpsButton = true;
     float strafeSpeed = 7.0f, strafeAccel = 1.0f;
+    bool chamsEnemy = false, chamsHands = false, chamsWeapon = false, chamsWalls = true;
+    int chamsStyle = 0;                             // 0 flat, 1 solid, 2 glass, 3 glow
+    float chamsAlpha = 0.45f;
+    float chamsColor[3] = { 1.0f, 0.2f, 0.3f }, handsColor[3] = { 0.2f, 0.9f, 1.0f }, weaponColor[3] = { 1.0f, 0.8f, 0.1f };
     float fov = 0.20f;                              // radius as a fraction of screen height
     float color[3] = { 0.55f, 0.35f, 1.0f };
 };
