@@ -50,7 +50,10 @@ namespace {
     void* localPlayer = nullptr;
     uint32_t localSeen = 0;
     std::atomic<int> localTeam{-1}, seen{0}, redirected{0};
-    std::atomic<bool> jumpRequest{false};
+    bool jumpHeld = false, jumpPress = false, flagA = false, flagB = false;
+    int moves = 0, inputs = 0, ammoLeft = -1;
+    void *mFind, *tManager, *manager;
+    size_t oLocal, oInputA, oInputB;
     const char* state = "waiting";
 
     // breadcrumbs for crashes: the last line in the file is the last step that was reached
@@ -125,7 +128,9 @@ namespace {
         static std::map<void*, Vector3> recoil;                     // original values
         void* weaponry = Ptr(localPlayer, oWeaponry);
         void* gun = weaponry ? Ptr(weaponry, oWeapon) : nullptr;
+        ammoLeft = -1;
         if (!gun || !IsA(gunClass, ClassOf(gun))) return;           // knife, grenade
+        ammoLeft = *(short*)((uintptr_t)gun + oMagazine);
         if (cfg.infAmmo) {
             short& magazine = *(short*)((uintptr_t)gun + oMagazine);
             short& reserve = *(short*)((uintptr_t)gun + oReserve);
@@ -149,6 +154,32 @@ namespace {
         }
     }
 
+    // PlayerManager knows who we are
+    void* ManagerLocal() {
+        static uint32_t next = 0;
+        if (!mFind || !tManager) return nullptr;
+        if (NowMs() >= next) {
+            next = NowMs() + 1000;
+            struct Array { void* klass; void* monitor; void* bounds; size_t length; void* items[1]; };
+            Array* all = (Array*)Call(mFind, nullptr, tManager);
+            manager = all && all->length ? all->items[0] : nullptr;
+        }
+        return manager ? Ptr(manager, oLocal) : nullptr;
+    }
+
+    void (*old_Input)(void*, void*, float, float, void*);
+    void hook_Input(void* self, void* input, float a, float b, void* method) {
+        if (input && localPlayer && Ptr(localPlayer, oMovement) == self) {
+            inputs++;
+            flagA = *(bool*)((uintptr_t)input + oInputA);
+            flagB = *(bool*)((uintptr_t)input + oInputB);
+            bool held = cfg.swapJumpFlag ? flagB : flagA;
+            if (held && !jumpHeld) jumpPress = true;
+            jumpHeld = held;
+        }
+        old_Input(self, input, a, b, method);
+    }
+
     void (*old_Frame)(void*);
     void hook_Frame(void* method) {
         old_Frame(method);
@@ -159,14 +190,19 @@ namespace {
         Vector3 eye;
         int width = 0, height = 0;
         if (CameraPosition(camera, eye) && Value(mWidth, nullptr, width) && Value(mHeight, nullptr, height) && height > 0) {
+            void* mine = ManagerLocal();
+            float nearest = 1e9f;
             for (auto it = alive.begin(); it != alive.end();) {
                 if (now - it->second > kStaleMs) { it = alive.erase(it); continue; }
                 void* player = (it++)->first;
-                if (!Ptr(player, oBot)) {                     // humans are never stored
+                if (player == mine || !Ptr(player, oBot)) {   // ourselves and humans are never stored
                     void* biped = Ptr(player, oBiped);
                     void* head = biped ? Ptr(biped, oBone[0]) : nullptr;
                     Vector3 pos;
-                    if (head && Value(mPosition, head, pos) && Length(Sub(pos, eye)) < kLocalRadius) {
+                    float d = head && Value(mPosition, head, pos) ? Length(Sub(pos, eye)) : 1e8f;
+                    // without the manager: the closest non-bot to the camera
+                    if (player == mine || (!mine && d < nearest)) {
+                        nearest = d;
                         localPlayer = player;
                         localSeen = now;
                         localTeam = *(uint8_t*)((uintptr_t)player + oTeam);
@@ -202,17 +238,25 @@ namespace {
         static float vertical = 0.0f;
         static bool jumping = false;
         TRACE_ONCE("move: enter");
+        static void* last = nullptr;
         void* movement = localPlayer ? Ptr(localPlayer, oMovement) : nullptr;
         if (movement && Ptr(movement, oController) == self) {
             bool grounded = false;
             float dt = 0.0f;
             Value(mGrounded, self, grounded);
             Value(mDeltaTime, nullptr, dt);
-            bool air = jumpRequest.exchange(false) && cfg.airJump;
-            if (air || (cfg.bhop && cfg.bhOn && grounded && !(jumping && vertical > 0))) {
+            moves++;
+            if (last != self) { last = self; jumping = false; }
+            bool air = cfg.airJump && jumpPress && !grounded;
+            jumpPress = false;
+            if (air || (cfg.bhop && jumpHeld && grounded && !(jumping && vertical > 0))) {
                 vertical = cfg.jumpSpeed;
                 jumping = true;
             } else if (jumping && grounded && vertical <= 0) jumping = false;
+            if (cfg.bhop && jumpHeld && !grounded) {          // longer jumps
+                motion.x *= cfg.bhopSpeed;
+                motion.z *= cfg.bhopSpeed;
+            }
             if (jumping) {
                 motion.y = vertical * dt;
                 vertical -= cfg.gravity * dt;
@@ -260,7 +304,10 @@ namespace Esp {
     int ShotsSeen() { return seen; }
     int ShotsRedirected() { return redirected; }
 
-    void RequestJump() { jumpRequest = true; }
+    void Debug(char* out, int size) {
+        snprintf(out, size, "local %s, move %d, input %d (%d %d), ammo %d",
+                 localPlayer ? "yes" : "no", moves, inputs, flagA, flagB, ammoLeft);
+    }
 
     std::vector<Bot> Snapshot() {
         std::vector<Bot> out;
@@ -345,6 +392,23 @@ namespace Esp {
         state = "esp ready";
 
         // movement and weapon mods, optional: esp keeps working if a name is off
+        void* manage = klass("PlayerManager");
+        void* object = klass("Object");
+        auto getMethods = (void* (*)(void*, void**))sym("il2cpp_class_get_methods");
+        auto methodName = (const char* (*)(void*))sym("il2cpp_method_get_name");
+        auto paramCount = (uint32_t (*)(void*))sym("il2cpp_method_get_param_count");
+        auto paramType = (void* (*)(void*, uint32_t))sym("il2cpp_method_get_param");
+        auto typeName = (char* (*)(void*))sym("il2cpp_type_get_name");
+        auto classType = (void* (*)(void*))sym("il2cpp_class_get_type");
+        auto typeObject = (void* (*)(void*))sym("il2cpp_type_get_object");
+        if (manage && object && getMethods && methodName && paramCount && paramType && typeName && classType && typeObject &&
+            off(manage, "<cflj>k__BackingField", oLocal)) {
+            void* it = nullptr;
+            while (void* m = getMethods(object, &it))
+                if (!strcmp(methodName(m), "FindObjectsOfType") && paramCount(m) == 1 &&
+                    strstr(typeName(paramType(m, 0)), "System.Type")) mFind = m;
+            tManager = typeObject(classType(manage));
+        }
         void* weaponry = klass("WeaponryController");
         void* weapon = klass("GunController");
         void* params = klass("GunParameters");
@@ -364,13 +428,19 @@ namespace Esp {
         if (move && mGrounded && mDeltaTime && movement && off(player, "<cfjc>k__BackingField", oMovement) &&
             off(movement, "<cfwr>k__BackingField", oController)) { Trace("install: hooking move"); DobbyHook(*(void**)move, (void*)hook_Move, (void**)&old_Move); }
         else { state = "movement not found"; }
+        void* command = klass("bau");                    // movement input: two buttons
+        void* input = movement ? method(movement, "nym", 3) : nullptr;
+        if (input && command && off(command, "cfwy", oInputA) && off(command, "cfwz", oInputB))
+            DobbyHook(*(void**)input, (void*)hook_Input, (void**)&old_Input);
+        else { state = "input not found"; }
 
         void* gun = klass("GunController");
         void* shot = gun ? method(gun, kShotMethod, 3) : nullptr;
         if (!shot) { state = "shot method not found"; return; }
         Trace("install: hooking shot");
         DobbyHook(*(void**)shot, (void*)hook_Shot, (void**)&old_Shot);
-        state = oWeaponry ? "ready" : "weapon fields not found";
+        if (!oWeaponry) state = "weapon fields not found";
+        else if (old_Input && old_Move) state = "ready";
         Trace(state);
     }
 }
