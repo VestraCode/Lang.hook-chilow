@@ -38,8 +38,6 @@ namespace {
     constexpr size_t kOffAccMult = 0x18C;           // GunController
     constexpr size_t kOffAccAccum = 0x160;          // GunController
     constexpr size_t kOffBbbTransform = 0x18;       // bbb: rig Transform
-    constexpr size_t kOffMagazine = 0;              // FILL: int magazine field of GunController (dump.cs); 0 = found by shooting
-    constexpr int kAmmoProbes = 3;                  // shots needed to find it
     constexpr float kCamSmooth = 0.35f;
     // order matters: menu.cpp links these by index
     constexpr const char* kBoneNames[Esp::kBones] = {
@@ -149,7 +147,7 @@ namespace {
         return best;
     }
 
-    size_t gunSize = 0, movementSize = 0;
+    size_t gunSize = 0;
 
     void* LocalGun() {
         if (!localPlayer || !oWeaponry) return nullptr;
@@ -168,49 +166,20 @@ namespace {
         } else if (it != saved.end()) { *v = it->second; saved.erase(it); }
     }
 
-    // ---- infinite ammo: the magazine is the int that drops by one from shot to shot ----
-    size_t oMagazine = kOffMagazine;
-    std::map<void*, int> magazine;                   // highest value seen per gun
-
-    void FindMagazine(void* gun) {
-        static void* last = nullptr;
-        static std::vector<int> before;
-        static std::vector<size_t> found;
-        static int probes = 0;
-        size_t size = gunSize < 0x800 ? gunSize : 0x800;
-        if (oMagazine || size <= 0x10) return;
-        std::vector<int> now((int*)gun, (int*)gun + size / 4);
-        if (gun == last && before.size() == now.size()) {
-            std::vector<size_t> dropped;
-            for (size_t i = 4; i < now.size(); i++)
-                if (before[i] - now[i] == 1 && now[i] >= 0 && now[i] < 500) dropped.push_back(i * 4);
-            if (!dropped.empty()) {                  // pellets of one shot change nothing
-                std::vector<size_t> both;
-                for (size_t o : found)
-                    for (size_t d : dropped)
-                        if (o == d) both.push_back(o);
-                if (both.empty()) { found = dropped; probes = 1; }
-                else { found = both; probes++; }
-                if (probes >= kAmmoProbes) {
-                    oMagazine = found[0];
-                    magazine[gun] = before[oMagazine / 4];
-                    char line[48];
-                    snprintf(line, sizeof(line), "ammo: magazine at 0x%zx", oMagazine);
-                    Trace(line);
-                }
-            }
-        }
-        last = gun;
-        before.swap(now);
-    }
+    // ---- infinite ammo: GunController keeps two shorts behind xqa/xqb and xqc/xqd (magazine, reserve) ----
+    void *mAmmoGet[2], *mAmmoSet[2];
+    std::map<void*, int> ammoTop[2];                 // highest value seen per gun
 
     void KeepAmmo() {
         void* gun = LocalGun();
-        if (!gun || !oMagazine || !cfg.infAmmo) return;
-        int* v = (int*)((uintptr_t)gun + oMagazine);
-        int& top = magazine[gun];
-        if (*v > top && *v < 500) top = *v;
-        if (top > 0) *v = top;
+        if (!gun || !cfg.infAmmo) return;
+        for (int i = 0; i < 2; i++) {
+            short value = 0;
+            if (!mAmmoGet[i] || !mAmmoSet[i] || !Value(mAmmoGet[i], gun, value)) continue;
+            int& top = ammoTop[i][gun];
+            if (value > top) top = value;
+            else if (value < top) { short full = (short)top; Call(mAmmoSet[i], gun, &full); }
+        }
     }
 
     void WeaponMods() {
@@ -452,12 +421,11 @@ namespace {
     // ---- air strafe: extra acceleration along the view inside the game's air physics ----
     int airTicks = 0;
 
+    size_t oMover = 0;
+
     bool LocalMover(void* self) {
         void* movement = localPlayer && oMovement ? Ptr(localPlayer, oMovement) : nullptr;
-        if (!movement) return false;
-        for (size_t o = 0x10; o + 8 <= movementSize; o += 8)
-            if (Ptr(movement, o) == self) return true;
-        return false;
+        return movement && oMover && Ptr(movement, oMover) == self;
     }
 
     void* (*old_Air)(void*, float*, float, float, float, bool, float, void*);
@@ -713,7 +681,7 @@ namespace {
             }
         }
         bool own = self && self == LocalGun();
-        if (own && cfg.infAmmo) FindMagazine(self);
+        if (own) KeepAmmo();                        // remember the count before the first shot
         void* result = old_Shot(self, a, origin, aim, method);
         if (own) KeepAmmo();
         return result;
@@ -736,8 +704,8 @@ namespace Esp {
     }
 
     void ModsDebug(char* out, int size) {
-        snprintf(out, size, "ammo 0x%zx (0 = shoot %d times), strafe %s %d",
-                 oMagazine, kAmmoProbes, old_Air ? "ok" : "off", airTicks);
+        snprintf(out, size, "weapon %s, move %s, ammo %s, strafe %s %d", oWeaponry ? "ok" : "off",
+                 old_Move && old_Input ? "ok" : "off", mAmmoSet[0] ? "ok" : "off", old_Air ? "ok" : "off", airTicks);
     }
 
     void ChamsDebug(char* out, int size) {
@@ -783,8 +751,10 @@ namespace Esp {
         struct Attached { void* thread; void (*detach)(void*); ~Attached() { detach(thread); } } guard{ attach(domain()), detach };
         size_t n = 0;
         void** list = assemblies(domain(), &n);
-        // FILL: namespace of a class if status says "class not found" (see "// Namespace:" above it in dump.cs)
-        const char* spaces[] = { "", "Chillow.StandChillow.Player", "Chillow.StandChillow.Inventory.Gun", "UnityEngine" };
+        // namespaces as listed in dump.cs
+        const char* spaces[] = { "", "Chillow.StandChillow.Player", "Chillow.StandChillow.Player.Weaponry",
+                                 "Chillow.StandChillow.Player.Movement", "Chillow.StandChillow.Player.Movement.Remastered",
+                                 "Chillow.StandChillow.Inventory", "Chillow.StandChillow.Inventory.Gun", "UnityEngine" };
         auto klass = [&](const char* name) -> void* {
             for (const char* ns : spaces)
                 for (size_t i = 0; i < n; i++)
@@ -875,7 +845,6 @@ namespace Esp {
         if (instanceSize) {
             playerSize = instanceSize(player);
             if (gunClass) gunSize = instanceSize(gunClass);
-            if (movement) movementSize = instanceSize(movement);
         }
         mSetPosition = method(transform, "set_position", 1);
         mForward     = method(transform, "get_forward", 0);
@@ -901,9 +870,12 @@ namespace Esp {
         ChamsInstall(sym, klass, method, (void* (*)(void*))sym("il2cpp_class_get_type"),
                      (void* (*)(void*))sym("il2cpp_type_get_object"));
         Trace(ca.ready ? "install: chams ok" : ca.missing);
-        void* mover = klass("bbb");                      // FILL: its namespace in spaces[] if the menu says "strafe off"
+        const char* ammo[4] = { "xqa", "xqb", "xqc", "xqd" };    // get, set magazine; get, set reserve
+        for (int i = 0; i < 4 && gunClass; i++)
+            (i % 2 ? mAmmoSet : mAmmoGet)[i / 2] = method(gunClass, ammo[i], i % 2);
+        void* mover = klass("bbb");
         void* air = mover ? method(mover, "ovv", 4) : nullptr;
-        if (air && movementSize && mRight && mForward) {
+        if (air && movement && off(movement, "cfvo", oMover) && mRight && mForward) {
             Trace("install: hooking air physics");
             DobbyHook(*(void**)air, (void*)hook_Air, (void**)&old_Air);
         }
