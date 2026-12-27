@@ -34,6 +34,12 @@ namespace {
     constexpr size_t kOffHitDistance = 0x1C;        // RaycastHit.m_Distance
     constexpr uint32_t kReapplyMs = 500;            // not more often than this after the game drops tps
     constexpr float kWallGap = 0.30f;
+    constexpr size_t kOffRecoilMult = 0x180;        // GunController
+    constexpr size_t kOffAccMult = 0x18C;           // GunController
+    constexpr size_t kOffAccAccum = 0x160;          // GunController
+    constexpr size_t kOffBbbTransform = 0x18;       // bbb: rig Transform
+    constexpr size_t kOffMagazine = 0;              // FILL: int magazine field of GunController (dump.cs); 0 = found by shooting
+    constexpr int kAmmoProbes = 3;                  // shots needed to find it
     constexpr float kCamSmooth = 0.35f;
     // order matters: menu.cpp links these by index
     constexpr const char* kBoneNames[Esp::kBones] = {
@@ -143,12 +149,82 @@ namespace {
         return best;
     }
 
+    size_t gunSize = 0, movementSize = 0;
+
+    void* LocalGun() {
+        if (!localPlayer || !oWeaponry) return nullptr;
+        void* weaponry = Ptr(localPlayer, oWeaponry);
+        void* gun = weaponry ? Ptr(weaponry, oWeapon) : nullptr;
+        return gun && IsA(gunClass, ClassOf(gun)) ? gun : nullptr;
+    }
+
+    // zero a float while the toggle is on, put the original back when it goes off
+    void Zero(std::map<void*, float>& saved, void* gun, size_t offset, bool on) {
+        float* v = (float*)((uintptr_t)gun + offset);
+        auto it = saved.find(gun);
+        if (on) {
+            if (it == saved.end()) saved[gun] = *v;
+            *v = 0.0f;
+        } else if (it != saved.end()) { *v = it->second; saved.erase(it); }
+    }
+
+    // ---- infinite ammo: the magazine is the int that drops by one from shot to shot ----
+    size_t oMagazine = kOffMagazine;
+    std::map<void*, int> magazine;                   // highest value seen per gun
+
+    void FindMagazine(void* gun) {
+        static void* last = nullptr;
+        static std::vector<int> before;
+        static std::vector<size_t> found;
+        static int probes = 0;
+        size_t size = gunSize < 0x800 ? gunSize : 0x800;
+        if (oMagazine || size <= 0x10) return;
+        std::vector<int> now((int*)gun, (int*)gun + size / 4);
+        if (gun == last && before.size() == now.size()) {
+            std::vector<size_t> dropped;
+            for (size_t i = 4; i < now.size(); i++)
+                if (before[i] - now[i] == 1 && now[i] >= 0 && now[i] < 500) dropped.push_back(i * 4);
+            if (!dropped.empty()) {                  // pellets of one shot change nothing
+                std::vector<size_t> both;
+                for (size_t o : found)
+                    for (size_t d : dropped)
+                        if (o == d) both.push_back(o);
+                if (both.empty()) { found = dropped; probes = 1; }
+                else { found = both; probes++; }
+                if (probes >= kAmmoProbes) {
+                    oMagazine = found[0];
+                    magazine[gun] = before[oMagazine / 4];
+                    char line[48];
+                    snprintf(line, sizeof(line), "ammo: magazine at 0x%zx", oMagazine);
+                    Trace(line);
+                }
+            }
+        }
+        last = gun;
+        before.swap(now);
+    }
+
+    void KeepAmmo() {
+        void* gun = LocalGun();
+        if (!gun || !oMagazine || !cfg.infAmmo) return;
+        int* v = (int*)((uintptr_t)gun + oMagazine);
+        int& top = magazine[gun];
+        if (*v > top && *v < 500) top = *v;
+        if (top > 0) *v = top;
+    }
+
     void WeaponMods() {
         static std::map<void*, Vector3> recoil;                     // original values
+        static std::map<void*, float> kick, spread;
         void* weaponry = Ptr(localPlayer, oWeaponry);
         void* gun = weaponry ? Ptr(weaponry, oWeapon) : nullptr;
         if (!gun || !IsA(gunClass, ClassOf(gun))) return;           // knife, grenade
         guns++;
+        if (gunSize > kOffRecoilMult + 16) {
+            Zero(kick, gun, kOffRecoilMult, cfg.noRecoil);
+            Zero(spread, gun, kOffAccMult, cfg.noSpread);
+            if (cfg.noSpread) *(float*)((uintptr_t)gun + kOffAccAccum) = 0.0f;
+        }
         void* params = Ptr(gun, oParams);
         void* r = params ? Ptr(params, oRecoil) : nullptr;
         if (!r) return;
@@ -373,6 +449,36 @@ namespace {
         return at + imm * 4 == (uintptr_t)target;
     }
 
+    // ---- air strafe: extra acceleration along the view inside the game's air physics ----
+    int airTicks = 0;
+
+    bool LocalMover(void* self) {
+        void* movement = localPlayer && oMovement ? Ptr(localPlayer, oMovement) : nullptr;
+        if (!movement) return false;
+        for (size_t o = 0x10; o + 8 <= movementSize; o += 8)
+            if (Ptr(movement, o) == self) return true;
+        return false;
+    }
+
+    void* (*old_Air)(void*, float*, float, float, float, bool, float, void*);
+    void* hook_Air(void* self, float* vel, float wx, float wy, float wz, bool grounded, float dt, void* method) {
+        void* result = old_Air(self, vel, wx, wy, wz, grounded, dt, method);
+        bool wanted = cfg.airStrafe || (cfg.bhop && jumpHeld);
+        float length = sqrtf(wx * wx + wz * wz);
+        if (!wanted || grounded || !vel || !(dt > 0 && dt < 0.2f) || !(length > 1e-6f) || !LocalMover(self)) return result;
+        void* transform = Ptr(self, kOffBbbTransform);
+        Vector3 right, forward;
+        if (!transform || !Value(mRight, transform, right) || !Value(mForward, transform, forward)) return result;
+        float x = (right.x * wx + forward.x * wz) / length, z = (right.z * wx + forward.z * wz) / length;
+        float add = cfg.strafeSpeed - (vel[0] * x + vel[2] * z);    // room left along the wish direction
+        if (!(add > 0.01f)) return result;
+        float step = fminf(cfg.strafeAccel * 100.0f * dt, add);
+        vel[0] += x * step;
+        vel[2] += z * step;
+        airTicks++;
+        return result;
+    }
+
     void (*old_Input)(void*, void*, float, float, void*);
     void hook_Input(void* self, void* input, float a, float b, void* method) {
         if (input && localPlayer && Ptr(localPlayer, oMovement) == self) {
@@ -436,7 +542,7 @@ namespace {
                 if (Sample(player, camera, eye, (float)width / height, t) && t.draw.distance > 0.4f) list.push_back(t);
             }
         }
-        if (localPlayer && oWeaponry) { TRACE_ONCE("weapon: enter"); WeaponMods(); TRACE_ONCE("weapon: ok"); }
+        if (localPlayer && oWeaponry) { TRACE_ONCE("weapon: enter"); WeaponMods(); KeepAmmo(); TRACE_ONCE("weapon: ok"); }
         int best = cfg.silent ? BestTarget(list) : -1;
         if (best >= 0) list[best].draw.target = true;
         std::lock_guard<std::mutex> g(lock);
@@ -517,7 +623,11 @@ namespace {
                 }
             }
         }
-        return old_Shot(self, a, origin, aim, method);
+        bool own = self && self == LocalGun();
+        if (own && cfg.infAmmo) FindMagazine(self);
+        void* result = old_Shot(self, a, origin, aim, method);
+        if (own) KeepAmmo();
+        return result;
     }
 }
 
@@ -534,6 +644,11 @@ namespace Esp {
     void ViewDebug(char* out, int size) {
         snprintf(out, size, "tps %s (state 0x%zx), aa hook %s, bot reads %d, spoofed %d", SetTps && SetFps ? "ok" : "bad rva",
                  oViewState, old_Position ? "ok" : "off", botReads.load(), spoofed.load());
+    }
+
+    void ModsDebug(char* out, int size) {
+        snprintf(out, size, "ammo 0x%zx (0 = shoot %d times), strafe %s %d",
+                 oMagazine, kAmmoProbes, old_Air ? "ok" : "off", airTicks);
     }
 
     std::vector<Bot> Snapshot() {
@@ -663,7 +778,11 @@ namespace Esp {
             off(data, limits[2], oLimit[2]) && off(movement, "cfvn", found)) oTranslation = found;
         for (int i = 0; i < kExtra; i++) off(biped, kExtraBones[i], oExtra[i]);
         auto instanceSize = (int (*)(void*))sym("il2cpp_class_instance_size");
-        if (instanceSize) playerSize = instanceSize(player);
+        if (instanceSize) {
+            playerSize = instanceSize(player);
+            if (gunClass) gunSize = instanceSize(gunClass);
+            if (movement) movementSize = instanceSize(movement);
+        }
         mSetPosition = method(transform, "set_position", 1);
         mForward     = method(transform, "get_forward", 0);
         mRight       = method(transform, "get_right", 0);
@@ -685,6 +804,12 @@ namespace Esp {
             Trace("install: hooking get_position");
             DobbyHook(*(void**)mPosition, (void*)hook_Position, (void**)&old_Position);
         } else Trace("install: bot aim rva mismatch");
+        void* mover = klass("bbb");                      // FILL: its namespace in spaces[] if the menu says "strafe off"
+        void* air = mover ? method(mover, "ovv", 4) : nullptr;
+        if (air && movementSize && mRight && mForward) {
+            Trace("install: hooking air physics");
+            DobbyHook(*(void**)air, (void*)hook_Air, (void**)&old_Air);
+        }
         void* command = klass("bau");                    // movement input: two buttons
         void* input = movement ? method(movement, "nym", 3) : nullptr;
         if (input && command && off(command, "cfwy", oInputA) && off(command, "cfwz", oInputB))
