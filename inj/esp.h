@@ -13,6 +13,7 @@ namespace Esp {
     void Debug(char* out, int size);                 // state of the local player mods
     void ViewDebug(char* out, int size);             // third person / anti aim state
     void ModsDebug(char* out, int size);             // infinite ammo / air strafe state
+    void ChamsDebug(char* out, int size);
     int ShotsSeen();
     int ShotsRedirected();
 }
