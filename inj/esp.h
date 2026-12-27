@@ -9,7 +9,7 @@ namespace Esp {
     void Install();
     std::vector<Bot> Snapshot();
     const char* Status();
-    void RequestJump();
+    void Debug(char* out, int size);                 // state of the local player mods
     int ShotsSeen();
     int ShotsRedirected();
 }
