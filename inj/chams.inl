@@ -152,7 +152,7 @@ void ChamsTick() {
         if (cfg.chamsEnemy)
             for (auto& it : alive) {
                 void* player = it.first;
-                if (player == localPlayer || !localPlayer || !Ptr(player, oBot)) continue;   // bots only
+                if (player == localPlayer || !localPlayer) continue;
                 if (cfg.teamCheck && Team(player) == localTeam) continue;
                 ChamsCollect(player, ca.skinnedType, kChamsEnemy);
                 ChamsCollect(player, ca.meshType, kChamsEnemy);
