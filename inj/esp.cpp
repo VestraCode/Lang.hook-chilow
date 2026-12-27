@@ -1,19 +1,23 @@
-// Bot-only ESP and silent aim: both see only players that own a BotPlayerController (the AI brain).
+// Bot-only ESP and silent aim (both see only players that own a BotPlayerController) plus local player mods.
 // Everything is resolved by name through the il2cpp API, no RVAs.
 #include <math.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <vector>
 #include "common.h"
 #include "dobby.h"
 #include "elfsym.h"
 #include "esp.h"
 
 namespace {
-    constexpr uint32_t kStaleMs = 100;
+    constexpr uint32_t kStaleMs = 100;              // player not updated for this long: dead or gone
+    constexpr uint32_t kFrameMs = 300;              // no frame sampled for this long: left the match
+    constexpr int kAimBones[] = { 0, 1, 2 };
     constexpr float kLocalRadius = 1.0f;            // a shot starting this close to the camera is ours
     // obfuscated names from dump.cs
     constexpr const char* kBotField = "<cfiy>k__BackingField";
@@ -29,16 +33,39 @@ namespace {
     Vector3 Sub(Vector3 a, Vector3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
     float Length(Vector3 v) { return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z); }
 
-    struct Target { Esp::Bot draw; Vector3 head; float fromCenter; int team; uint32_t time; };
+    struct Target { Esp::Bot draw; Vector3 head; Vector3 aim[3]; float fromCenter; int team; };
 
     void* (*Invoke)(void*, void*, void**, void**);
-    void *mMainCamera, *mWorldToScreen, *mPosition, *mTransform, *mWidth, *mHeight;
+    void *mMainCamera, *mToViewport, *mPosition, *mTransform, *mWidth, *mHeight, *mGrounded, *mDeltaTime;
+    void* (*ClassOf)(void*);
+    bool (*IsA)(void*, void*);
+    void* gunClass;
+    size_t oWeaponry, oWeapon, oMagazine, oReserve, oParams, oRecoil, oHorizontal, oVertical, oKick, oMovement, oController;
     size_t oBot, oTeam, oBiped, oBone[Esp::kBones];
 
     std::mutex lock;
-    std::map<void*, Target> bots;
+    std::vector<Target> bots;                        // rebuilt every frame
+    uint32_t published = 0;
+    std::map<void*, uint32_t> alive;                 // game thread only
+    void* localPlayer = nullptr;
+    uint32_t localSeen = 0;
     std::atomic<int> localTeam{-1}, seen{0}, redirected{0};
+    std::atomic<bool> jumpRequest{false};
     const char* state = "waiting";
+
+    // breadcrumbs for crashes: the last line in the file is the last step that was reached
+    void Trace(const char* step) {
+        static char path[256];
+        if (!path[0]) {
+            char pkg[128] = {};
+            if (FILE* f = fopen("/proc/self/cmdline", "r")) { fread(pkg, 1, sizeof(pkg) - 1, f); fclose(f); }
+            snprintf(path, sizeof(path), "/sdcard/Android/data/%s/files/lang.hook.log", pkg);
+            remove(path);
+        }
+        if (FILE* f = fopen(path, "a")) { fprintf(f, "%s\n", step); fclose(f); }
+        LOGI("%s", step);
+    }
+#define TRACE_ONCE(step) do { static bool done = false; if (!done) { done = true; Trace(step); } } while (0)
 
     uint32_t NowMs() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000u + t.tv_nsec / 1000000u; }
     void* Ptr(void* obj, size_t offset) { return *(void**)((uintptr_t)obj + offset); }
@@ -62,68 +89,152 @@ namespace {
         return transform && Value(mPosition, transform, pos);
     }
 
-    // game thread
-    void Sample(void* player) {
-        void* biped = Ptr(player, oBiped);
-        if (!biped) return;
-        void* headBone = Ptr(biped, oBone[0]);
-        void* camera;
-        Vector3 eye, head;
-        if (!headBone || !CameraPosition(camera, eye) || !Value(mPosition, headBone, head)) return;
-        int team = *(uint8_t*)((uintptr_t)player + oTeam);
-        if (!Ptr(player, oBot)) {                         // humans are never stored
-            if (Length(Sub(head, eye)) < kLocalRadius) localTeam = team;
-            return;
-        }
-        int width = 0, height = 0;
-        if (!Value(mWidth, nullptr, width) || !Value(mHeight, nullptr, height) || width <= 0 || height <= 0) return;
+    bool Enemy(const Target& t) { return !cfg.teamCheck || t.team != localTeam; }
 
-        Target t = {};
-        t.head = head;
-        t.team = team;
-        t.draw.distance = Length(Sub(head, eye));
+    // game thread, after the cameras have moved
+    bool Sample(void* player, void* camera, Vector3 eye, float aspect, Target& t) {
+        void* biped = Ptr(player, oBiped);
+        if (!biped) return false;
+        t.team = *(uint8_t*)((uintptr_t)player + oTeam);
         t.fromCenter = 1e9f;
         for (int i = 0; i < Esp::kBones; i++) {
-            if (!cfg.skeleton && i != 0 && i != 12 && i != 15) continue;   // box needs head and feet
+            if (!cfg.skeleton && i > 2 && i != 12 && i != 15) continue;
             void* bone = Ptr(biped, oBone[i]);
-            Vector3 world, screen;
-            if (!bone || !Value(mPosition, bone, world) || !Value(mWorldToScreen, camera, screen, &world) || screen.z <= 0) continue;
-            // Unity screen origin is bottom-left, so Y is flipped
-            t.draw.bone[i] = { screen.x / width, 1.0f - screen.y / height, true };
-            if (i == 0) t.fromCenter = hypotf(screen.x - width / 2.0f, screen.y - height / 2.0f) / height;
+            Vector3 world, view;
+            if (!bone || !Value(mPosition, bone, world)) return false;
+            if (i < 3) t.aim[i] = world;
+            if (i == 0) t.draw.distance = Length(Sub(world, eye));
+            // viewport coords are 0..1 with a bottom-left origin, independent of render scale
+            if (!Value(mToViewport, camera, view, &world) || view.z <= 0) continue;
+            t.draw.bone[i] = { view.x, 1.0f - view.y, true };
+            if (i == kAimBones[cfg.aimBone]) t.fromCenter = hypotf((view.x - 0.5f) * aspect, view.y - 0.5f);
         }
-        t.time = NowMs();
-        std::lock_guard<std::mutex> g(lock);
-        bots[player] = t;
+        return true;
     }
 
-    bool Enemy(const Target& t) { return !cfg.teamCheck || t.team != localTeam; }
+    int BestTarget(const std::vector<Target>& list) {
+        int best = -1;
+        float radius = cfg.fov;
+        for (size_t i = 0; i < list.size(); i++)
+            if (Enemy(list[i]) && list[i].fromCenter <= radius) { radius = list[i].fromCenter; best = (int)i; }
+        return best;
+    }
+
+    void WeaponMods() {
+        static std::map<void*, std::pair<short, short>> ammo;
+        static std::map<void*, Vector3> recoil;                     // original values
+        void* weaponry = Ptr(localPlayer, oWeaponry);
+        void* gun = weaponry ? Ptr(weaponry, oWeapon) : nullptr;
+        if (!gun || !IsA(gunClass, ClassOf(gun))) return;           // knife, grenade
+        if (cfg.infAmmo) {
+            short& magazine = *(short*)((uintptr_t)gun + oMagazine);
+            short& reserve = *(short*)((uintptr_t)gun + oReserve);
+            auto& top = ammo[gun];
+            if (magazine > top.first) top.first = magazine;
+            if (reserve > top.second) top.second = reserve;
+            magazine = top.first;
+            reserve = top.second;
+        }
+        void* params = Ptr(gun, oParams);
+        void* r = params ? Ptr(params, oRecoil) : nullptr;
+        if (!r) return;
+        float* values[3] = { (float*)((uintptr_t)r + oHorizontal), (float*)((uintptr_t)r + oVertical), (float*)((uintptr_t)r + oKick) };
+        auto saved = recoil.find(r);
+        if (cfg.noRecoil) {
+            if (saved == recoil.end()) recoil[r] = { *values[0], *values[1], *values[2] };
+            for (float* v : values) *v = 0.0f;
+        } else if (saved != recoil.end()) {
+            *values[0] = saved->second.x; *values[1] = saved->second.y; *values[2] = saved->second.z;
+            recoil.erase(saved);
+        }
+    }
+
+    void (*old_Frame)(void*);
+    void hook_Frame(void* method) {
+        old_Frame(method);
+        TRACE_ONCE("frame: enter");
+        uint32_t now = NowMs();
+        std::vector<Target> list;
+        void* camera;
+        Vector3 eye;
+        int width = 0, height = 0;
+        if (CameraPosition(camera, eye) && Value(mWidth, nullptr, width) && Value(mHeight, nullptr, height) && height > 0) {
+            for (auto it = alive.begin(); it != alive.end();) {
+                if (now - it->second > kStaleMs) { it = alive.erase(it); continue; }
+                void* player = (it++)->first;
+                if (!Ptr(player, oBot)) {                     // humans are never stored
+                    void* biped = Ptr(player, oBiped);
+                    void* head = biped ? Ptr(biped, oBone[0]) : nullptr;
+                    Vector3 pos;
+                    if (head && Value(mPosition, head, pos) && Length(Sub(pos, eye)) < kLocalRadius) {
+                        localPlayer = player;
+                        localSeen = now;
+                        localTeam = *(uint8_t*)((uintptr_t)player + oTeam);
+                    }
+                    continue;
+                }
+                TRACE_ONCE("frame: first bot");
+                Target t = {};
+                if (Sample(player, camera, eye, (float)width / height, t)) list.push_back(t);
+            }
+        }
+        if (localPlayer && now - localSeen > kStaleMs) localPlayer = nullptr;
+        if (localPlayer && oWeaponry) { TRACE_ONCE("weapon: enter"); WeaponMods(); TRACE_ONCE("weapon: ok"); }
+        int best = cfg.silent ? BestTarget(list) : -1;
+        if (best >= 0) list[best].draw.target = true;
+        std::lock_guard<std::mutex> g(lock);
+        bots.swap(list);
+        TRACE_ONCE("frame: ok");
+        published = now;
+    }
 
     void (*old_Update)(void*, void*);
     void hook_Update(void* self, void* method) {
+        TRACE_ONCE("update: enter");
         old_Update(self, method);
-        if (cfg.esp || cfg.silent) Sample(self);
+        TRACE_ONCE("update: ok");
+        alive[self] = NowMs();
+    }
+
+    // bhop and air jump: we own the vertical part of the local controller's motion while airborne
+    int (*old_Move)(void*, Vector3, void*);
+    int hook_Move(void* self, Vector3 motion, void* method) {
+        static float vertical = 0.0f;
+        static bool jumping = false;
+        TRACE_ONCE("move: enter");
+        void* movement = localPlayer ? Ptr(localPlayer, oMovement) : nullptr;
+        if (movement && Ptr(movement, oController) == self) {
+            bool grounded = false;
+            float dt = 0.0f;
+            Value(mGrounded, self, grounded);
+            Value(mDeltaTime, nullptr, dt);
+            bool air = jumpRequest.exchange(false) && cfg.airJump;
+            if (air || (cfg.bhop && cfg.bhOn && grounded && !(jumping && vertical > 0))) {
+                vertical = cfg.jumpSpeed;
+                jumping = true;
+            } else if (jumping && grounded && vertical <= 0) jumping = false;
+            if (jumping) {
+                motion.y = vertical * dt;
+                vertical -= cfg.gravity * dt;
+            }
+        }
+        TRACE_ONCE("move: ok");
+        return old_Move(self, motion, method);
     }
 
     void* (*old_Shot)(void*, int, Vector3, Vector3, void*);
     void* hook_Shot(void* self, int a, Vector3 origin, Vector3 aim, void* method) {
         seen++;
+        TRACE_ONCE("shot: enter");
         void* camera;
         Vector3 eye;
         if (cfg.silent && CameraPosition(camera, eye) && Length(Sub(origin, eye)) < kLocalRadius) {
-            float best = cfg.fov;
             Vector3 target;
             bool found = false;
             {
                 std::lock_guard<std::mutex> g(lock);
-                uint32_t now = NowMs();
-                for (auto& it : bots) {
-                    const Target& t = it.second;
-                    if (now - t.time > kStaleMs || !Enemy(t) || t.fromCenter > best) continue;
-                    best = t.fromCenter;
-                    target = t.head;
-                    found = true;
-                }
+                int best = NowMs() - published < kFrameMs ? BestTarget(bots) : -1;
+                if (best >= 0) { target = bots[best].aim[cfg.aimBone]; found = true; }
             }
             if (found) {
                 Vector3 to = Sub(target, origin);
@@ -149,18 +260,19 @@ namespace Esp {
     int ShotsSeen() { return seen; }
     int ShotsRedirected() { return redirected; }
 
+    void RequestJump() { jumpRequest = true; }
+
     std::vector<Bot> Snapshot() {
         std::vector<Bot> out;
         std::lock_guard<std::mutex> g(lock);
-        uint32_t now = NowMs();
-        for (auto it = bots.begin(); it != bots.end();) {
-            if (now - it->second.time > kStaleMs) it = bots.erase(it);
-            else { if (Enemy(it->second)) out.push_back(it->second.draw); ++it; }
-        }
+        if (NowMs() - published < kFrameMs)
+            for (const Target& t : bots)
+                if (Enemy(t)) out.push_back(t.draw);
         return out;
     }
 
     void Install() {
+        Trace("install: start");
         auto sym = [](const char* name) -> void* {
             SymQuery q = { "libil2cpp.so", name, nullptr, false };
             dl_iterate_phdr(SymVisit, &q);
@@ -177,8 +289,12 @@ namespace Esp {
         API(field, "il2cpp_class_get_field_from_name", void*, void*, const char*)
         API(offset, "il2cpp_field_get_offset", size_t, void*)
         API(invoke, "il2cpp_runtime_invoke", void*, void*, void*, void**, void**)
+        API(classOf, "il2cpp_object_get_class", void*, void*)
+        API(isA, "il2cpp_class_is_assignable_from", bool, void*, void*)
 #undef API
         Invoke = invoke;
+        ClassOf = classOf;
+        IsA = isA;
         // detach on every exit path: an attached thread that just dies takes the game with it
         struct Attached { void* thread; void (*detach)(void*); ~Attached() { detach(thread); } } guard{ attach(domain()), detach };
         size_t n = 0;
@@ -211,22 +327,50 @@ namespace Esp {
             if (!off(biped, kBoneNames[i], oBone[i])) { state = "bone not found"; return; }
 
         mMainCamera    = method(camera, "get_main", 0);
-        mWorldToScreen = method(camera, "WorldToScreenPoint", 1);
+        mToViewport    = method(camera, "WorldToViewportPoint", 1);
         mTransform     = method(component, "get_transform", 0);
         mPosition      = method(transform, "get_position", 0);
         mWidth         = method(screen, "get_width", 0);
         mHeight        = method(screen, "get_height", 0);
         void* update   = method(player, "Update", 0);
-        if (!mMainCamera || !mWorldToScreen || !mTransform || !mPosition || !mWidth || !mHeight || !update) {
+        if (!mMainCamera || !mToViewport || !mTransform || !mPosition || !mWidth || !mHeight || !update) {
             state = "method not found"; return;
         }
+        void* canvas = klass("Canvas");
+        void* frame = canvas ? method(canvas, "SendWillRenderCanvases", 0) : nullptr;
+        if (!frame) { state = "frame method not found"; return; }
+        Trace("install: hooking update and frame");
         DobbyHook(*(void**)update, (void*)hook_Update, (void**)&old_Update);
+        DobbyHook(*(void**)frame, (void*)hook_Frame, (void**)&old_Frame);
         state = "esp ready";
+
+        // movement and weapon mods, optional: esp keeps working if a name is off
+        void* weaponry = klass("WeaponryController");
+        void* weapon = klass("GunController");
+        void* params = klass("GunParameters");
+        void* recoil = klass("RecoilParameters");
+        void* movement = klass("MovementController");
+        void* controller = klass("CharacterController");
+        void* time = klass("Time");
+        if (weaponry && weapon && params && recoil &&
+            off(player, "<cfja>k__BackingField", oWeaponry) && off(weaponry, "<cfoc>k__BackingField", oWeapon) &&
+            off(weapon, "cluj", oMagazine) && off(weapon, "cluk", oReserve) && off(weapon, "<clvn>k__BackingField", oParams) &&
+            off(params, "_recoilParameters", oRecoil) && off(recoil, "horizontalRange", oHorizontal) &&
+            off(recoil, "verticalRange", oVertical) && off(recoil, "cameraDeviationCoeff", oKick)) gunClass = weapon;
+        else oWeaponry = 0;
+        void* move = controller ? method(controller, "Move", 1) : nullptr;
+        mGrounded = controller ? method(controller, "get_isGrounded", 0) : nullptr;
+        mDeltaTime = time ? method(time, "get_deltaTime", 0) : nullptr;
+        if (move && mGrounded && mDeltaTime && movement && off(player, "<cfjc>k__BackingField", oMovement) &&
+            off(movement, "<cfwr>k__BackingField", oController)) { Trace("install: hooking move"); DobbyHook(*(void**)move, (void*)hook_Move, (void**)&old_Move); }
+        else { state = "movement not found"; }
 
         void* gun = klass("GunController");
         void* shot = gun ? method(gun, kShotMethod, 3) : nullptr;
-        if (!shot) { state = "esp ready, shot method not found"; return; }
+        if (!shot) { state = "shot method not found"; return; }
+        Trace("install: hooking shot");
         DobbyHook(*(void**)shot, (void*)hook_Shot, (void**)&old_Shot);
-        state = "ready";
+        state = oWeaponry ? "ready" : "weapon fields not found";
+        Trace(state);
     }
 }
