@@ -7,14 +7,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: fix layout
         run: |
-          if [ ! -f jni/main.cpp ]; then
-            for z in *.zip; do [ -f "$z" ] && unzip -o "$z"; done
-          fi
-          if [ ! -f jni/main.cpp ] && [ -f main.cpp ]; then
-            mkdir -p jni
-            mv *.cpp *.h *.hpp jni/
-          fi
-          ls -R . | grep -v '^./.git'
+          if [ -d inj ] && [ ! -d jni ]; then mv inj jni; fi
+          if [ -f jni/Main.cpp ]; then mv jni/Main.cpp jni/main.cpp; fi
+          ls jni
           test -f jni/main.cpp
       - run: git clone --depth 1 --branch v1.89.9 https://github.com/ocornut/imgui.git imgui
       - run: NDK="$ANDROID_NDK_LATEST_HOME" sh build.sh
