@@ -14,7 +14,12 @@ struct Settings {
     float jumpSpeed = 4.5f, gravity = 14.0f;
     float fov = 0.20f;                              // radius as a fraction of screen height
     float color[3] = { 0.55f, 0.35f, 1.0f };
+
+    // добавлено, чтобы esp.cpp компилировался
+    bool infAmmo = false;
+    bool airJump = false;
 };
+
 extern Settings cfg;
 
 namespace Menu {
