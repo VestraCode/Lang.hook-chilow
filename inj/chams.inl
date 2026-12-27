@@ -13,8 +13,10 @@ struct ChamsApi {
     uintptr_t (*pin)(void*, bool);                   // uint32 or pointer depending on the Unity version
     void (*unpin)(uintptr_t);
     void *materialClass, *skinnedType, *meshType;
-    void *find, *ctor, *setColor, *setInt, *getShared, *setShared, *getChildren, *destroy, *setFlags;
+    void *find, *ctor, *createWithShader, *setColor, *setColorId, *setInt, *setFloat, *setFloatId, *propertyId;
+    void *getShared, *setShared, *setArray, *getChildren, *getChildren2, *gameObject, *componentsInternal, *destroy, *setFlags;
     bool ready = false;
+    char missing[128] = "not installed";
 } ca;
 
 struct Painted { uintptr_t self, original, replacement; void* material; bool wanted; };
@@ -31,7 +33,39 @@ void* Invoke2(void* method, void* obj, void* a, void* b = nullptr) {
     if (exc) chamsErrors++;
     return exc ? nullptr : result;
 }
-void SetInt(void* material, const char* name, int value) { Invoke2(ca.setInt, material, ca.newString(name), &value); }
+
+// every step below has a fallback: the build strips whatever the game itself never calls
+int PropertyId(const char* name) {
+    void* boxed = Invoke2(ca.propertyId, nullptr, ca.newString(name));
+    return boxed ? *(int*)((char*)boxed + 0x10) : 0;
+}
+void SetInt(void* material, const char* name, int value) {
+    float f = value;
+    if (ca.setInt) Invoke2(ca.setInt, material, ca.newString(name), &value);
+    else if (ca.setFloat) Invoke2(ca.setFloat, material, ca.newString(name), &f);
+    else { int id = PropertyId(name); Invoke2(ca.setFloatId, material, &id, &f); }
+}
+void SetColor(void* material, float* color) {
+    if (ca.setColor) Invoke2(ca.setColor, material, ca.newString("_Color"), color);
+    else { int id = PropertyId("_Color"); Invoke2(ca.setColorId, material, &id, color); }
+}
+void SetShared(void* renderer, void* array) {
+    if (ca.setShared) { Invoke2(ca.setShared, renderer, array); return; }
+    int length = (int)((Il2Array*)array)->length;
+    Invoke2(ca.setArray, renderer, array, &length);
+}
+void* Children(void* component, void* type) {
+    bool no = false, yes = true;
+    if (ca.getChildren) return Invoke2(ca.getChildren, component, type);
+    if (ca.getChildren2) return Invoke2(ca.getChildren2, component, type, &no);
+    void* object = Call(ca.gameObject, component);
+    if (!object) return nullptr;
+    void* args[6] = { type, &no, &yes, &no, &no, nullptr };
+    void* exc = nullptr;
+    void* result = Invoke(ca.componentsInternal, object, args, &exc);
+    if (exc) chamsErrors++;
+    return exc ? nullptr : result;
+}
 
 void* ChamsGetMaterial(int group) {
     ChamsMaterial& m = chamsMat[group];
@@ -43,7 +77,8 @@ void* ChamsGetMaterial(int group) {
     if (!Alive(shader)) return nullptr;
     void* material = ca.newObject(ca.materialClass);
     uintptr_t handle = ca.pin(material, false);
-    Invoke2(ca.ctor, material, shader);
+    if (ca.ctor) Invoke2(ca.ctor, material, shader);
+    else Invoke2(ca.createWithShader, nullptr, material, shader);
     if (!Alive(material)) { ca.unpin(handle); return nullptr; }
     int hide = 61;                                   // HideAndDontSave: survives scene loads
     if (ca.setFlags) Invoke2(ca.setFlags, material, &hide);
@@ -55,7 +90,7 @@ void* ChamsGetMaterial(int group) {
         SetInt(material, "_ZTest", walls ? 8 : 4);   // Always : LessEqual
     }
     // the old one is replaced on the renderers by the scan that follows
-    if (Alive(m.object)) Invoke2(ca.destroy, nullptr, m.object);
+    if (ca.destroy && Alive(m.object)) Invoke2(ca.destroy, nullptr, m.object);
     if (m.handle) ca.unpin(m.handle);
     m = { handle, material, key };
     return material;
@@ -66,7 +101,7 @@ void* (*chamsTarget)(uintptr_t) = nullptr;
 
 void ChamsDrop(Painted& p, void* renderer) {
     void* original = chamsTarget(p.original);
-    if (Alive(renderer) && original) Invoke2(ca.setShared, renderer, original);
+    if (Alive(renderer) && original) SetShared(renderer, original);
     ca.unpin(p.self); ca.unpin(p.original); ca.unpin(p.replacement);
 }
 
@@ -88,13 +123,13 @@ void ChamsPaint(void* renderer, void* material) {
     for (size_t i = 0; i < copy->length; i++) copy->items[i] = material;   // the material itself is held by the chamsMat handle
     p.material = material;
     p.wanted = true;
-    Invoke2(ca.setShared, renderer, copy);
+    SetShared(renderer, copy);
 }
 
 void ChamsCollect(void* player, void* type, int group) {
     void* material = ChamsGetMaterial(group);
     if (!material) return;
-    Il2Array* all = (Il2Array*)Call(ca.getChildren, player, type);
+    Il2Array* all = (Il2Array*)Children(player, type);
     if (!all) return;
     for (size_t i = 0; i < all->length && i < 64; i++)
         if (Alive(all->items[i])) ChamsPaint(all->items[i], material);
@@ -104,7 +139,7 @@ void ChamsColor(int group, const float* rgb) {
     void* material = chamsMat[group].object;
     if (!Alive(material)) return;
     float color[4] = { rgb[0], rgb[1], rgb[2], cfg.chamsStyle == 2 ? cfg.chamsAlpha : 1.0f };
-    Invoke2(ca.setColor, material, ca.newString("_Color"), color);
+    SetColor(material, color);
 }
 
 void ChamsTick() {
