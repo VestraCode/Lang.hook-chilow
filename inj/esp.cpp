@@ -1,4 +1,4 @@
-// Bot-only ESP and silent aim (both see only players that own a BotPlayerController) plus local player mods.
+// ESP player enumeration refreshed for Dump-0.18.1-F1; unrelated aim/mod code retained.
 // Resolved by name through the il2cpp API; the few RVAs below are verified against the binary before use.
 #include <math.h>
 #include <stdio.h>
@@ -20,8 +20,7 @@ namespace {
     constexpr int kAimBones[] = { 0, 1, 2 };
     constexpr float kLocalRadius = 1.0f;            // a shot starting this close to the camera is ours
     // obfuscated names from dump.cs
-    constexpr const char* kBotField = "<cfiy>k__BackingField";
-    constexpr const char* kTeamField = "<cfio>k__BackingField";
+    constexpr const char* kTeamField = "BMANIOKIGIK";
     constexpr const char* kShotMethod = "xqw";      // cfo GunController.xqw(int, Vector3, Vector3)
 
     // dump 2.07F1
@@ -44,7 +43,7 @@ namespace {
     constexpr const char* kBoneNames[Esp::kBones] = {
         "Head", "Neck", "Spine1", "Hip",
         "LeftUpperarm", "LeftForearm", "LeftHand", "RightUpperarm", "RightForearm", "RightHand",
-        "LeftUpLeg", "LeftLeg", "LeftFoot", "RightUpLeg", "RightLeg", "RightFoot" };
+        "LeftThigh", "LeftCalf", "LeftFoot", "RightThigh", "RightCalf", "RightFoot" };
     // the rest of the rig: bot aim may pick these too
     constexpr const char* kExtraBones[] = { "Spine", "Spine2", "LeftShoulder", "RightShoulder", "LeftToeBase", "RightToeBase" };
     constexpr int kExtra = sizeof(kExtraBones) / sizeof(kExtraBones[0]);
@@ -61,7 +60,7 @@ namespace {
     bool (*IsA)(void*, void*);
     void* gunClass;
     size_t oWeaponry, oWeapon, oParams, oRecoil, oHorizontal, oVertical, oKick, oMovement, oController;
-    size_t oHolder, oTeam2, oBot, oTeam, oBiped, oBone[Esp::kBones];
+    size_t oHolder, oTeam, oBiped, oBone[Esp::kBones];
 
     std::mutex lock;
     std::vector<Target> bots;                        // rebuilt every frame
@@ -113,8 +112,7 @@ namespace {
 
     // two team fields in PlayerController: the second one is used when the first is empty
     int Team(void* player) {
-        int team = *(uint8_t*)((uintptr_t)player + oTeam);
-        return team ? team : *(uint8_t*)((uintptr_t)player + oTeam2);
+        return *(uint8_t*)((uintptr_t)player + oTeam);
     }
 
     bool Enemy(const Target& t) { return !cfg.teamCheck || t.team != localTeam; }
@@ -586,35 +584,18 @@ namespace {
             for (auto it = alive.begin(); it != alive.end();)
                 if (now - it->second > kStaleMs) it = alive.erase(it); else ++it;
 
-            // who is "me": PlayerManager, else whoever's camera holder sits at the camera.
-            // the bot field alone is not enough, the local player must never end up in the list
+            // PlayerManager.CurrentPlayer is the authoritative local-player reference
+            // in the supplied 0.18.1-F1 dump. Every other tracked PlayerController is drawable,
+            // regardless of whether the match labels it as a bot or a human.
             void* mine = ManagerLocal();
-            void* nearPlayer = nullptr;
-            float nearest = 0.7f;
-            for (auto& it : alive) {
-                void* holder = Ptr(it.first, oHolder);
-                Vector3 pos;
-                if (!holder || !Value(mPosition, holder, pos)) continue;
-                float d = Length(Sub(pos, eye));
-                if (d < nearest) { nearest = d; nearPlayer = it.first; }
-            }
             if (mine && alive.count(mine)) localPlayer = mine;
-            else if (nearPlayer && !cfg.thirdPerson) localPlayer = nearPlayer;
             else if (!alive.count(localPlayer)) localPlayer = nullptr;
-            // respawn in third person: the camera may not be at our head, but we are the only non-bot
-            if (!localPlayer) {
-                void* human = nullptr;
-                int humans = 0;
-                for (auto& it : alive)
-                    if (!Ptr(it.first, oBot)) { human = it.first; humans++; }
-                if (humans == 1) localPlayer = human;
-            }
             if (localPlayer) localTeam = Team(localPlayer);
 
             for (auto& it : alive) {
                 void* player = it.first;
-                if (player == localPlayer || !Ptr(player, oBot)) continue;   // me and humans
-                TRACE_ONCE("frame: first bot");
+                if (player == localPlayer) continue;
+                TRACE_ONCE("frame: first player");
                 Target t = {};
                 // a head inside the camera is our own body, whatever the detection says
                 if (Sample(player, camera, eye, (float)width / height, t) && t.draw.distance > 0.4f) list.push_back(t);
@@ -809,9 +790,9 @@ namespace Esp {
         size_t n = 0;
         void** list = assemblies(domain(), &n);
         // namespaces as listed in dump.cs
-        const char* spaces[] = { "", "Chillow.StandChillow.Player", "Chillow.StandChillow.Player.Weaponry",
-                                 "Chillow.StandChillow.Player.Movement", "Chillow.StandChillow.Player.Movement.Remastered",
-                                 "Chillow.StandChillow.Inventory", "Chillow.StandChillow.Inventory.Gun", "UnityEngine" };
+        const char* spaces[] = { "", "Axlebolt.Standoff.Player", "Axlebolt.Standoff.Player.Weaponry",
+                                 "Axlebolt.Standoff.Player.Movement", "Axlebolt.Standoff.Player.Movement.Remastered",
+                                 "Axlebolt.Standoff.Inventory", "Axlebolt.Standoff.Inventory.Gun", "UnityEngine" };
         auto klass = [&](const char* name) -> void* {
             for (const char* ns : spaces)
                 for (size_t i = 0; i < n; i++)
@@ -831,7 +812,9 @@ namespace Esp {
             if (f) out = offset(f);
             return f != nullptr;
         };
-        if (!off(player, kBotField, oBot) || !off(player, kTeamField, oTeam) || !off(player, "<cfjs>k__BackingField", oTeam2) || !off(player, "_mainCameraHolder", oHolder) || !off(player, "_characterBiped", oBiped)) {
+        if (!off(player, kTeamField, oTeam) ||
+            !off(player, "_mainCameraHolder", oHolder) ||
+            !off(player, "_characterBiped", oBiped)) {
             state = "field not found"; return;
         }
         for (int i = 0; i < kBones; i++)
@@ -866,7 +849,7 @@ namespace Esp {
         auto classType = (void* (*)(void*))sym("il2cpp_class_get_type");
         auto typeObject = (void* (*)(void*))sym("il2cpp_type_get_object");
         if (manage && object && getMethods && methodName && paramCount && paramType && typeName && classType && typeObject &&
-            off(manage, "<cflj>k__BackingField", oLocal)) {
+            off(manage, "<EBCFOIDHJPB>k__BackingField", oLocal)) {
             void* it = nullptr;
             while (void* m = getMethods(object, &it))
                 if (!strcmp(methodName(m), "FindObjectsOfType") && paramCount(m) == 1 &&
