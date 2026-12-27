@@ -11,7 +11,7 @@ namespace {
     constexpr int kLinks[][2] = { {0,1},{1,2},{2,3}, {1,4},{4,5},{5,6}, {1,7},{7,8},{8,9},
                                   {3,10},{10,11},{11,12}, {3,13},{13,14},{14,15} };
     // button and menu rects: x0, y0, x1, y1
-    std::atomic<float> rects[2][4];                  // 0 open, 1 menu
+    std::atomic<float> rects[3][4];                  // 0 open, 1 menu, 2 third person
 
     bool Inside(int i, float x, float y) { return x >= rects[i][0] && x <= rects[i][2] && y >= rects[i][1] && y <= rects[i][3]; }
     void Clear(int i) { rects[i][0] = 0; rects[i][2] = -1; }
@@ -67,7 +67,7 @@ namespace {
 }
 
 bool Menu::Hit(float x, float y) {
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 3; i++)
         if (Inside(i, x, y)) return true;
     return false;
 }
@@ -86,9 +86,19 @@ void Menu::Draw(float w, float h) {
     StoreRect(0, true);
     ImGui::End();
 
+    if (cfg.tpsButton) {
+        ImGui::SetNextWindowPos(ImVec2(10 * u, 60 * u), ImGuiCond_FirstUseEver);
+        ImGui::Begin("##tps", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                       ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings);
+        if (ImGui::Button(cfg.thirdPerson ? "3rd: on###tpsbtn" : "3rd: off###tpsbtn", ImVec2(70 * u, 34 * u)))
+            cfg.thirdPerson = !cfg.thirdPerson;
+        StoreRect(2, true);
+        ImGui::End();
+    } else Clear(2);
+
     if (!open) { Clear(1); return; }
     ImGui::SetNextWindowPos(ImVec2(w / 2 - 210 * u, h / 2 - 165 * u), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(420 * u, 330 * u));
+    ImGui::SetNextWindowSize(ImVec2(420 * u, 400 * u));
     ImGui::Begin("lang.hook (bots)", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings);
     if (ImGui::BeginTabBar("tabs")) {
         if (ImGui::BeginTabItem("esp")) {
@@ -110,6 +120,14 @@ void Menu::Draw(float w, float h) {
         }
         if (ImGui::BeginTabItem("player")) {
             ImGui::Checkbox("no recoil", &cfg.noRecoil);
+            ImGui::Checkbox("no spread", &cfg.noSpread);
+            ImGui::Checkbox("infinite ammo", &cfg.infAmmo);
+            ImGui::Checkbox("air strafe", &cfg.airStrafe);
+            ImGui::SliderFloat("strafe speed", &cfg.strafeSpeed, 3.0f, 20.0f);
+            ImGui::SliderFloat("strafe accel", &cfg.strafeAccel, 0.2f, 4.0f);
+            char mods[96];
+            Esp::ModsDebug(mods, sizeof(mods));
+            ImGui::TextUnformatted(mods);
             ImGui::Checkbox("bhop (hold jump)", &cfg.bhop);
             ImGui::SliderFloat("bhop speed", &cfg.bhopSpeed, 5.0f, 20.0f);
             ImGui::SliderFloat("jump", &cfg.jumpSpeed, 2.0f, 9.0f);
@@ -122,6 +140,7 @@ void Menu::Draw(float w, float h) {
         }
         if (ImGui::BeginTabItem("view")) {
             ImGui::Checkbox("third person", &cfg.thirdPerson);
+            ImGui::Checkbox("screen button", &cfg.tpsButton);
             ImGui::SliderFloat("distance##tps", &cfg.tpsDistance, 1.0f, 8.0f);
             ImGui::Checkbox("wall check", &cfg.tpsWalls);
             ImGui::Separator();
