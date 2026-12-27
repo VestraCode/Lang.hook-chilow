@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <pthread.h>
+#include <atomic>
 #include <unistd.h>
 #include <string.h>
 #include <stdint.h>
@@ -88,6 +89,10 @@ jint hook_RegisterNatives(JNIEnv* env, jclass destinationClass, JNINativeMethod*
     return old_RegisterNatives(env, destinationClass, methods, totalMethodCount);
 }
 
+// frames rendered so far, il2cpp is surely initialized after a few hundred
+static std::atomic<int> gFrames{0};
+static constexpr int kWarmupFrames = 300;
+
 // ---------------- overlay ----------------
 static constexpr ImU32 kBoxColor = IM_COL32(150, 110, 255, 255);
 static constexpr float kBoxThickness = 2.0f;
@@ -118,6 +123,7 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
     eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
     eglQuerySurface(dpy, surf, EGL_HEIGHT, &h);
     if (w < 100 || h < 100) return old_eglSwapBuffers(dpy, surf);
+    gFrames++;
 
     ImGuiIO& io = ImGui::GetIO();
     static bool init = false;
@@ -168,7 +174,7 @@ static void* hack_thread(void*) {
     if (swap) DobbyHook(swap, (void*)hook_eglSwapBuffers, (void**)&old_eglSwapBuffers);
     uintptr_t base = 0;
     while (!base) { dl_iterate_phdr(FindIl2cpp, &base); usleep(200000); }
-    sleep(1);
+    while (gFrames < kWarmupFrames) usleep(200000);
     Esp::Install();
     return nullptr;
 }
