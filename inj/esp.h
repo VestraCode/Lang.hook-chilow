@@ -5,10 +5,11 @@ namespace Esp {
     constexpr int kBones = 16;
     // normalized screen coords, origin top-left
     struct Point { float x, y; bool ok; };
-    struct Bot { Point bone[kBones]; float distance; };
+    struct Bot { Point bone[kBones]; float distance; bool target; };
     void Install();
     std::vector<Bot> Snapshot();
     const char* Status();
+    void RequestJump();
     int ShotsSeen();
     int ShotsRedirected();
 }
