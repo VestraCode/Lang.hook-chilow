@@ -185,6 +185,11 @@ void Menu::Draw(float w, float h) {
             ImGui::Combo("bone", &cfg.aimBone, "head\0neck\0body\0");
             ImGui::SliderFloat("fov", &cfg.fov, 0.05f, 0.6f);
             ImGui::Text("shots %d, redirected %d", Esp::ShotsSeen(), Esp::ShotsRedirected());
+            ImGui::Separator();
+            ImGui::Checkbox("wall shot", &cfg.wallShot);
+            char wall[64];
+            Esp::WallDebug(wall, sizeof(wall));
+            ImGui::TextUnformatted(wall);
         }
         if (page == 2) {
             ImGui::Checkbox("no recoil", &cfg.noRecoil);
