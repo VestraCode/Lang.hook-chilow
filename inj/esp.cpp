@@ -32,7 +32,7 @@ namespace {
     constexpr size_t kOffRoot = 0xA0;               // PlayerController: root Transform
     constexpr size_t kOffBipedMap = 0x120;          // PlayerController: BipedMap read by bot aim
     constexpr size_t kOffHitDistance = 0x1C;        // RaycastHit.m_Distance
-    constexpr size_t kOffViewState = 0;             // FILL: int view state field (2 = tps), "class PlayerController" in dump.cs
+    constexpr uint32_t kReapplyMs = 500;            // not more often than this after the game drops tps
     constexpr float kWallGap = 0.30f;
     constexpr float kCamSmooth = 0.35f;
     // order matters: menu.cpp links these by index
@@ -201,12 +201,33 @@ namespace {
     void (*SetFps)(void*, void*);
     uintptr_t il2cppBase = 0;
     size_t oExtra[kExtra];
+    size_t playerSize = 0, oViewState = 0;           // 1 = fps, 2 = tps
+
+    // find the view state field without an offset: the int that follows fps/tps switches as 1,2,1,2
+    void FindViewState(void* player) {
+        size_t size = playerSize < 0x800 ? playerSize : 0x800;
+        if (size <= 0x10) return;
+        std::vector<int> shot[4];
+        for (int i = 0; i < 4; i++) {
+            (i % 2 ? SetTps : SetFps)(player, nullptr);      // ends in tps
+            shot[i].assign((int*)player, (int*)player + size / 4);
+        }
+        for (size_t i = 4; i < size / 4; i++)
+            if (shot[0][i] == 1 && shot[1][i] == 2 && shot[2][i] == 1 && shot[3][i] == 2) {
+                oViewState = i * 4;
+                char line[48];
+                snprintf(line, sizeof(line), "tps: view state at 0x%zx", oViewState);
+                Trace(line);
+                return;
+            }
+    }
 
     // the game's own view switch, then our camera behind the shoulder
     void ThirdPerson() {
         static void* player = nullptr;
         static bool applied = false, smoothing = false;
         static float eyeHeight = -1;
+        static uint32_t appliedAt = 0;
         static Vector3 smooth;
         if (player != localPlayer) { player = localPlayer; applied = smoothing = false; eyeHeight = -1; }   // respawn, new match
         if (!localPlayer || !SetTps || !SetFps) return;
@@ -214,8 +235,17 @@ namespace {
             if (applied) { SetFps(localPlayer, nullptr); applied = smoothing = false; eyeHeight = -1; }
             return;
         }
-        bool lost = kOffViewState && *(int*)((uintptr_t)localPlayer + kOffViewState) != 2;
-        if (!applied || lost) { SetTps(localPlayer, nullptr); applied = true; }
+        // the game goes back to fps on death/respawn, often on the same player object
+        bool lost = applied && oViewState && *(int*)((uintptr_t)localPlayer + oViewState) == 1 &&
+                    NowMs() - appliedAt > kReapplyMs;
+        if (!applied || lost) {
+            if (!oViewState) FindViewState(localPlayer);
+            SetTps(localPlayer, nullptr);
+            applied = true;
+            appliedAt = NowMs();
+            smoothing = false;
+            eyeHeight = -1;
+        }
 
         void* camera = Call(mMainCamera, nullptr);
         void* cam = camera ? Call(mTransform, camera) : nullptr;
@@ -387,6 +417,14 @@ namespace {
             if (mine && alive.count(mine)) localPlayer = mine;
             else if (nearPlayer && !cfg.thirdPerson) localPlayer = nearPlayer;
             else if (!alive.count(localPlayer)) localPlayer = nullptr;
+            // respawn in third person: the camera may not be at our head, but we are the only non-bot
+            if (!localPlayer) {
+                void* human = nullptr;
+                int humans = 0;
+                for (auto& it : alive)
+                    if (!Ptr(it.first, oBot)) { human = it.first; humans++; }
+                if (humans == 1) localPlayer = human;
+            }
             if (localPlayer) localTeam = Team(localPlayer);
 
             for (auto& it : alive) {
@@ -494,8 +532,8 @@ namespace Esp {
     }
 
     void ViewDebug(char* out, int size) {
-        snprintf(out, size, "tps %s, aa hook %s, bot reads %d, spoofed %d", SetTps && SetFps ? "ok" : "bad rva",
-                 old_Position ? "ok" : "off", botReads.load(), spoofed.load());
+        snprintf(out, size, "tps %s (state 0x%zx), aa hook %s, bot reads %d, spoofed %d", SetTps && SetFps ? "ok" : "bad rva",
+                 oViewState, old_Position ? "ok" : "off", botReads.load(), spoofed.load());
     }
 
     std::vector<Bot> Snapshot() {
@@ -624,6 +662,8 @@ namespace Esp {
         if (data && movement && off(data, limits[0], oLimit[0]) && off(data, limits[1], oLimit[1]) &&
             off(data, limits[2], oLimit[2]) && off(movement, "cfvn", found)) oTranslation = found;
         for (int i = 0; i < kExtra; i++) off(biped, kExtraBones[i], oExtra[i]);
+        auto instanceSize = (int (*)(void*))sym("il2cpp_class_instance_size");
+        if (instanceSize) playerSize = instanceSize(player);
         mSetPosition = method(transform, "set_position", 1);
         mForward     = method(transform, "get_forward", 0);
         mRight       = method(transform, "get_right", 0);
