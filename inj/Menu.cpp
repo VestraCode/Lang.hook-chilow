@@ -11,7 +11,10 @@ namespace {
     constexpr int kLinks[][2] = { {0,1},{1,2},{2,3}, {1,4},{4,5},{5,6}, {1,7},{7,8},{8,9},
                                   {3,10},{10,11},{11,12}, {3,13},{13,14},{14,15} };
     // button and menu rects: x0, y0, x1, y1
-    std::atomic<float> rects[2][4];
+    std::atomic<float> rects[4][4];                  // 0 open, 1 menu, 2 air jump, 3 bhop
+
+    bool Inside(int i, float x, float y) { return x >= rects[i][0] && x <= rects[i][2] && y >= rects[i][1] && y <= rects[i][3]; }
+    void Clear(int i) { rects[i][0] = 0; rects[i][2] = -1; }
 
     void StoreRect(int i, bool visible) {
         ImVec2 p = ImGui::GetWindowPos(), s = ImGui::GetWindowSize();
@@ -32,7 +35,7 @@ namespace {
     void Load() {
         if (FILE* f = fopen(ConfigPath(), "rb")) {
             Settings s;
-            if (fread(&s, sizeof(s), 1, f) == 1) cfg = s;
+            if (fread(&s, sizeof(s), 1, f) == 1) { s.bhOn = false; if (s.aimBone < 0 || s.aimBone > 2) s.aimBone = 0; cfg = s; }
             fclose(f);
         }
     }
@@ -46,6 +49,7 @@ namespace {
                 for (auto& l : kLinks)
                     if (b.bone[l[0]].ok && b.bone[l[1]].ok) dl->AddLine(at(b.bone[l[0]]), at(b.bone[l[1]]), color, 1.5f * u);
             const Esp::Point& head = b.bone[0];
+            if (b.target && b.bone[cfg.aimBone].ok) dl->AddLine(ImVec2(w / 2, h / 2), at(b.bone[cfg.aimBone]), IM_COL32(255, 60, 60, 220), 1.5f * u);
             if (!head.ok || !b.bone[12].ok || !b.bone[15].ok) continue;
             float feet = (b.bone[12].y > b.bone[15].y ? b.bone[12].y : b.bone[15].y) * h;
             float height = feet - head.y * h;
@@ -62,9 +66,15 @@ namespace {
     }
 }
 
+bool Menu::Jump(float x, float y) {
+    if (!Inside(2, x, y)) return false;
+    Esp::RequestJump();
+    return true;
+}
+
 bool Menu::Hit(float x, float y) {
-    for (auto& r : rects)
-        if (x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]) return true;
+    for (int i = 0; i < 4; i++)
+        if (Inside(i, x, y)) return true;
     return false;
 }
 
@@ -82,7 +92,24 @@ void Menu::Draw(float w, float h) {
     StoreRect(0, true);
     ImGui::End();
 
-    if (!open) { rects[1][2] = -1; rects[1][0] = 0; return; }
+    const ImGuiWindowFlags bare = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                  ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings;
+    if (cfg.airJump) {
+        ImGui::SetNextWindowPos(ImVec2(w - 100 * u, h * 0.30f), ImGuiCond_FirstUseEver);
+        ImGui::Begin("##aj", nullptr, bare);
+        ImGui::Button("AJ", ImVec2(62 * u, 62 * u));    // handled by the touch hook, works with a second finger
+        StoreRect(2, true);
+        ImGui::End();
+    } else Clear(2);
+    if (cfg.bhop) {
+        ImGui::SetNextWindowPos(ImVec2(w - 100 * u, h * 0.16f), ImGuiCond_FirstUseEver);
+        ImGui::Begin("##bh", nullptr, bare);
+        if (ImGui::Button(cfg.bhOn ? "BH on" : "BH", ImVec2(62 * u, 62 * u))) cfg.bhOn = !cfg.bhOn;
+        StoreRect(3, true);
+        ImGui::End();
+    } else Clear(3);
+
+    if (!open) { Clear(1); return; }
     ImGui::SetNextWindowPos(ImVec2(w / 2 - 210 * u, h / 2 - 165 * u), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(420 * u, 330 * u));
     ImGui::Begin("lang.hook (bots)", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings);
@@ -99,8 +126,18 @@ void Menu::Draw(float w, float h) {
         if (ImGui::BeginTabItem("aim")) {
             ImGui::Checkbox("silent aim", &cfg.silent);
             ImGui::Checkbox("show fov", &cfg.showFov);
+            ImGui::Combo("bone", &cfg.aimBone, "head\0neck\0body\0");
             ImGui::SliderFloat("fov", &cfg.fov, 0.05f, 0.6f);
             ImGui::Text("shots %d, redirected %d", Esp::ShotsSeen(), Esp::ShotsRedirected());
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("player")) {
+            ImGui::Checkbox("infinite ammo", &cfg.infAmmo);
+            ImGui::Checkbox("no recoil", &cfg.noRecoil);
+            ImGui::Checkbox("bhop (BH button)", &cfg.bhop);
+            ImGui::Checkbox("air jump (AJ button)", &cfg.airJump);
+            ImGui::SliderFloat("jump", &cfg.jumpSpeed, 2.0f, 9.0f);
+            ImGui::SliderFloat("gravity", &cfg.gravity, 6.0f, 25.0f);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("config")) {
