@@ -15,6 +15,7 @@ namespace Esp {
     void ModsDebug(char* out, int size);             // infinite ammo / air strafe state
     void ChamsDebug(char* out, int size);
     void WorldDebug(char* out, int size);
+    void WallDebug(char* out, int size);
     int ShotsSeen();
     int ShotsRedirected();
 }
