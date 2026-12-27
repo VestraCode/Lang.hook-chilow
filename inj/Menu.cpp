@@ -11,7 +11,7 @@ namespace {
     constexpr int kLinks[][2] = { {0,1},{1,2},{2,3}, {1,4},{4,5},{5,6}, {1,7},{7,8},{8,9},
                                   {3,10},{10,11},{11,12}, {3,13},{13,14},{14,15} };
     // button and menu rects: x0, y0, x1, y1
-    std::atomic<float> rects[4][4];                  // 0 open, 1 menu, 2 air jump, 3 bhop
+    std::atomic<float> rects[2][4];                  // 0 open, 1 menu
 
     bool Inside(int i, float x, float y) { return x >= rects[i][0] && x <= rects[i][2] && y >= rects[i][1] && y <= rects[i][3]; }
     void Clear(int i) { rects[i][0] = 0; rects[i][2] = -1; }
@@ -35,7 +35,7 @@ namespace {
     void Load() {
         if (FILE* f = fopen(ConfigPath(), "rb")) {
             Settings s;
-            if (fread(&s, sizeof(s), 1, f) == 1) { s.bhOn = false; if (s.aimBone < 0 || s.aimBone > 2) s.aimBone = 0; cfg = s; }
+            if (fread(&s, sizeof(s), 1, f) == 1) { if (s.aimBone < 0 || s.aimBone > 2) s.aimBone = 0; cfg = s; }
             fclose(f);
         }
     }
@@ -66,14 +66,8 @@ namespace {
     }
 }
 
-bool Menu::Jump(float x, float y) {
-    if (!Inside(2, x, y)) return false;
-    Esp::RequestJump();
-    return true;
-}
-
 bool Menu::Hit(float x, float y) {
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 2; i++)
         if (Inside(i, x, y)) return true;
     return false;
 }
@@ -91,23 +85,6 @@ void Menu::Draw(float w, float h) {
     if (ImGui::Button("lang.hook", ImVec2(0, 34 * u))) open = !open;
     StoreRect(0, true);
     ImGui::End();
-
-    const ImGuiWindowFlags bare = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                                  ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings;
-    if (cfg.airJump) {
-        ImGui::SetNextWindowPos(ImVec2(w - 100 * u, h * 0.30f), ImGuiCond_FirstUseEver);
-        ImGui::Begin("##aj", nullptr, bare);
-        ImGui::Button("AJ", ImVec2(62 * u, 62 * u));    // handled by the touch hook, works with a second finger
-        StoreRect(2, true);
-        ImGui::End();
-    } else Clear(2);
-    if (cfg.bhop) {
-        ImGui::SetNextWindowPos(ImVec2(w - 100 * u, h * 0.16f), ImGuiCond_FirstUseEver);
-        ImGui::Begin("##bh", nullptr, bare);
-        if (ImGui::Button(cfg.bhOn ? "BH on" : "BH", ImVec2(62 * u, 62 * u))) cfg.bhOn = !cfg.bhOn;
-        StoreRect(3, true);
-        ImGui::End();
-    } else Clear(3);
 
     if (!open) { Clear(1); return; }
     ImGui::SetNextWindowPos(ImVec2(w / 2 - 210 * u, h / 2 - 165 * u), ImGuiCond_FirstUseEver);
@@ -134,10 +111,15 @@ void Menu::Draw(float w, float h) {
         if (ImGui::BeginTabItem("player")) {
             ImGui::Checkbox("infinite ammo", &cfg.infAmmo);
             ImGui::Checkbox("no recoil", &cfg.noRecoil);
-            ImGui::Checkbox("bhop (BH button)", &cfg.bhop);
-            ImGui::Checkbox("air jump (AJ button)", &cfg.airJump);
+            ImGui::Checkbox("bhop (hold jump)", &cfg.bhop);
+            ImGui::Checkbox("air jump (tap jump in the air)", &cfg.airJump);
+            ImGui::SliderFloat("bhop speed", &cfg.bhopSpeed, 1.0f, 2.0f);
             ImGui::SliderFloat("jump", &cfg.jumpSpeed, 2.0f, 9.0f);
             ImGui::SliderFloat("gravity", &cfg.gravity, 6.0f, 25.0f);
+            ImGui::Checkbox("jump = second input flag", &cfg.swapJumpFlag);
+            char debug[96];
+            Esp::Debug(debug, sizeof(debug));
+            ImGui::TextUnformatted(debug);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("config")) {
