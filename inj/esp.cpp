@@ -167,6 +167,65 @@ namespace {
         return manager ? Ptr(manager, oLocal) : nullptr;
     }
 
+    // bhop speed limits live in PlayerTranslationParametersR, originals are restored when off
+    size_t oTranslation, oLimit[3];
+    void SpeedParams(void* movement) {
+        static void* patched = nullptr;
+        static float saved[3];
+        void* data = oTranslation ? Ptr(movement, oTranslation) : nullptr;
+        if (!data) return;
+        float* v[3];
+        for (int i = 0; i < 3; i++) v[i] = (float*)((uintptr_t)data + oLimit[i]);
+        if (cfg.bhop) {
+            if (patched != data) { patched = data; for (int i = 0; i < 3; i++) saved[i] = *v[i]; }
+            *v[0] = cfg.bhopSpeed;                        // BunnyJumpMaxSpeed
+            *v[1] = cfg.bhopSpeed;                        // BhopMaxSpeed
+            *v[2] = cfg.bhopSpeed * 0.1f;                 // BhopSpeedStep
+        } else if (patched == data) {
+            for (int i = 0; i < 3; i++) *v[i] = saved[i];
+            patched = nullptr;
+        }
+    }
+
+    // the game's own view switch; names are obfuscated, so the pair is picked in the menu
+    void *mView[4][2], *mGetEuler, *mSetEuler;
+    void ThirdPerson() {
+        static void* player = nullptr;
+        static bool applied = false;
+        static int used = 0;
+        if (player != localPlayer) { player = localPlayer; applied = false; }
+        if (cfg.thirdPerson == applied) return;
+        if (cfg.thirdPerson) used = cfg.tpsMethod;
+        bool on = cfg.thirdPerson;
+        if (used < 2) { if (void* m = mView[used][on ? 0 : 1]) Call(m, localPlayer); }
+        else if (void* m = mView[used][0]) Call(m, localPlayer, &on);
+        applied = on;
+    }
+
+    // turns the local model, the camera stays where it is
+    void AntiAim() {
+        static void* model = nullptr;
+        static Vector3 original;
+        static float spin = 0;
+        static bool flip = false;
+        void* biped = Ptr(localPlayer, oBiped);
+        void* transform = biped && mGetEuler && mSetEuler ? Call(mTransform, biped) : nullptr;
+        if (!transform) return;
+        if (!cfg.antiAim) {
+            if (model == transform) { Call(mSetEuler, transform, &original); model = nullptr; }
+            return;
+        }
+        if (model != transform) {
+            if (!Value(mGetEuler, transform, original)) return;
+            model = transform;
+        }
+        flip = !flip;
+        spin = fmodf(spin + 25.0f, 360.0f);
+        Vector3 euler = original;
+        euler.y += cfg.aaMode == 0 ? 180.0f : cfg.aaMode == 1 ? (flip ? 90.0f : -90.0f) : spin;
+        Call(mSetEuler, transform, &euler);
+    }
+
     void (*old_Input)(void*, void*, float, float, void*);
     void hook_Input(void* self, void* input, float a, float b, void* method) {
         if (input && localPlayer && Ptr(localPlayer, oMovement) == self) {
@@ -176,6 +235,7 @@ namespace {
             bool held = cfg.swapJumpFlag ? flagB : flagA;
             if (held && !jumpHeld) jumpPress = true;
             jumpHeld = held;
+            SpeedParams(self);
         }
         old_Input(self, input, a, b, method);
     }
@@ -216,6 +276,7 @@ namespace {
         }
         if (localPlayer && now - localSeen > kStaleMs) localPlayer = nullptr;
         if (localPlayer && oWeaponry) { TRACE_ONCE("weapon: enter"); WeaponMods(); TRACE_ONCE("weapon: ok"); }
+        if (localPlayer) { ThirdPerson(); AntiAim(); }
         int best = cfg.silent ? BestTarget(list) : -1;
         if (best >= 0) list[best].draw.target = true;
         std::lock_guard<std::mutex> g(lock);
@@ -253,10 +314,6 @@ namespace {
                 vertical = cfg.jumpSpeed;
                 jumping = true;
             } else if (jumping && grounded && vertical <= 0) jumping = false;
-            if (cfg.bhop && jumpHeld && !grounded) {          // longer jumps
-                motion.x *= cfg.bhopSpeed;
-                motion.z *= cfg.bhopSpeed;
-            }
             if (jumping) {
                 motion.y = vertical * dt;
                 vertical -= cfg.gravity * dt;
@@ -428,6 +485,17 @@ namespace Esp {
         if (move && mGrounded && mDeltaTime && movement && off(player, "<cfjc>k__BackingField", oMovement) &&
             off(movement, "<cfwr>k__BackingField", oController)) { Trace("install: hooking move"); DobbyHook(*(void**)move, (void*)hook_Move, (void**)&old_Move); }
         else { state = "movement not found"; }
+        const char* limits[3] = { "<BunnyJumpMaxSpeed>k__BackingField", "<BhopMaxSpeed>k__BackingField", "<BhopSpeedStep>k__BackingField" };
+        void* data = klass("PlayerTranslationParametersR");
+        size_t found = 0;
+        if (data && movement && off(data, limits[0], oLimit[0]) && off(data, limits[1], oLimit[1]) &&
+            off(data, limits[2], oLimit[2]) && off(movement, "cfvn", found)) oTranslation = found;
+        const char* views[4][2] = { { "obz", "oca" }, { "ocd", "oce" }, { "occ", nullptr }, { "oci", nullptr } };
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 2; j++)
+                mView[i][j] = views[i][j] ? method(player, views[i][j], i < 2 ? 0 : 1) : nullptr;
+        mGetEuler = method(transform, "get_localEulerAngles", 0);
+        mSetEuler = method(transform, "set_localEulerAngles", 1);
         void* command = klass("bau");                    // movement input: two buttons
         void* input = movement ? method(movement, "nym", 3) : nullptr;
         if (input && command && off(command, "cfwy", oInputA) && off(command, "cfwz", oInputB))
