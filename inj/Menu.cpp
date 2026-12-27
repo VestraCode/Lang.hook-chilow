@@ -35,7 +35,7 @@ namespace {
     void Load() {
         if (FILE* f = fopen(ConfigPath(), "rb")) {
             Settings s;
-            if (fread(&s, sizeof(s), 1, f) == 1) { if (s.aimBone < 0 || s.aimBone > 2) s.aimBone = 0; cfg = s; }
+            if (fread(&s, sizeof(s), 1, f) == 1) { if (s.aimBone < 0 || s.aimBone > 2) s.aimBone = 0; s.thirdPerson = false; if (s.tpsMethod < 0 || s.tpsMethod > 3) s.tpsMethod = 0; cfg = s; }
             fclose(f);
         }
     }
@@ -113,13 +113,20 @@ void Menu::Draw(float w, float h) {
             ImGui::Checkbox("no recoil", &cfg.noRecoil);
             ImGui::Checkbox("bhop (hold jump)", &cfg.bhop);
             ImGui::Checkbox("air jump (tap jump in the air)", &cfg.airJump);
-            ImGui::SliderFloat("bhop speed", &cfg.bhopSpeed, 1.0f, 2.0f);
+            ImGui::SliderFloat("bhop speed", &cfg.bhopSpeed, 5.0f, 20.0f);
             ImGui::SliderFloat("jump", &cfg.jumpSpeed, 2.0f, 9.0f);
             ImGui::SliderFloat("gravity", &cfg.gravity, 6.0f, 25.0f);
             ImGui::Checkbox("jump = second input flag", &cfg.swapJumpFlag);
             char debug[96];
             Esp::Debug(debug, sizeof(debug));
             ImGui::TextUnformatted(debug);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("view")) {
+            ImGui::Checkbox("third person", &cfg.thirdPerson);
+            ImGui::Combo("tps method", &cfg.tpsMethod, "obz/oca\0ocd/oce\0occ(bool)\0oci(bool)\0");
+            ImGui::Checkbox("anti aim", &cfg.antiAim);
+            ImGui::Combo("mode", &cfg.aaMode, "backwards\0jitter\0spin\0");
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("config")) {
