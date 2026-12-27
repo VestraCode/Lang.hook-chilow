@@ -2,10 +2,13 @@
 #include <vector>
 
 namespace Esp {
+    constexpr int kBones = 16;
     // normalized screen coords, origin top-left
-    struct Box { float x, headY, feetY; };
-    extern bool enabled;
+    struct Point { float x, y; bool ok; };
+    struct Bot { Point bone[kBones]; float distance; };
     void Install();
-    std::vector<Box> Snapshot();
+    std::vector<Bot> Snapshot();
     const char* Status();
+    int ShotsSeen();
+    int ShotsRedirected();
 }
