@@ -5,6 +5,7 @@
 struct Settings {
     bool esp = true, box = true, skeleton = true, lines = false, distance = true;
     bool silent = false, showFov = true, teamCheck = true;
+    bool wallShot = false;
     int aimBone = 0;                                // 0 head, 1 neck, 2 body
     bool noRecoil = false, bhop = false;
     bool swapJumpFlag = false;
