@@ -10,16 +10,14 @@ struct Settings {
     bool swapJumpFlag = false;
     float bhopSpeed = 10.0f;
     bool thirdPerson = false, antiAim = false;
-    int tpsMethod = 0, aaMode = 0;                  // aa: 0 backwards, 1 jitter, 2 spin
+    float tpsDistance = 3.0f;
+    bool tpsWalls = true, aaVisual = true;
+    int aaMode = 0;                                 // 0 static, 1 jitter, 2 spin
+    float aaAngle = 180.0f, aaPitch = 45.0f, aaSpin = 720.0f;
     float jumpSpeed = 4.5f, gravity = 14.0f;
     float fov = 0.20f;                              // radius as a fraction of screen height
     float color[3] = { 0.55f, 0.35f, 1.0f };
-
-    // добавлено, чтобы esp.cpp компилировался
-    bool infAmmo = false;
-    bool airJump = false;
 };
-
 extern Settings cfg;
 
 namespace Menu {
