@@ -479,6 +479,58 @@ namespace {
         return result;
     }
 
+#include "chams.inl"
+
+    // il2cpp exports and Unity methods for chams
+    template <class Sym, class Klass>
+    void ChamsInstall(Sym sym, Klass klass, void* (*method)(void*, const char*, int), void* (*classType)(void*),
+                      void* (*typeObject)(void*)) {
+        auto getMethods = (void* (*)(void*, void**))sym("il2cpp_class_get_methods");
+        auto methodName = (const char* (*)(void*))sym("il2cpp_method_get_name");
+        auto paramCount = (uint32_t (*)(void*))sym("il2cpp_method_get_param_count");
+        auto paramType = (void* (*)(void*, uint32_t))sym("il2cpp_method_get_param");
+        auto typeName = (char* (*)(void*))sym("il2cpp_type_get_name");
+        ca.newObject = (void* (*)(void*))sym("il2cpp_object_new");
+        ca.newArray = (void* (*)(void*, uintptr_t))sym("il2cpp_array_new");
+        ca.newString = (void* (*)(const char*))sym("il2cpp_string_new");
+        ca.pin = (uintptr_t (*)(void*, bool))sym("il2cpp_gchandle_new");
+        ca.unpin = (void (*)(uintptr_t))sym("il2cpp_gchandle_free");
+        chamsTarget = (void* (*)(uintptr_t))sym("il2cpp_gchandle_get_target");
+        if (!getMethods || !methodName || !paramCount || !paramType || !typeName || !classType || !typeObject ||
+            !ca.newObject || !ca.newArray || !ca.newString || !ca.pin || !ca.unpin || !chamsTarget) return;
+
+        // overload picked by the type of its first parameter
+        auto pick = [&](void* k, const char* name, uint32_t count, const char* first) -> void* {
+            void* it = nullptr;
+            while (k)
+                if (void* m = getMethods(k, &it)) {
+                    if (!strcmp(methodName(m), name) && paramCount(m) == count && strstr(typeName(paramType(m, 0)), first)) return m;
+                } else break;
+            return nullptr;
+        };
+        void* material = klass("Material");
+        void* shader = klass("Shader");
+        void* renderer = klass("Renderer");
+        void* skinned = klass("SkinnedMeshRenderer");
+        void* mesh = klass("MeshRenderer");
+        void* component = klass("Component");
+        void* object = klass("Object");
+        if (!material || !shader || !renderer || !skinned || !mesh || !component || !object) return;
+        ca.materialClass = material;
+        ca.skinnedType = typeObject(classType(skinned));
+        ca.meshType = typeObject(classType(mesh));
+        ca.find = method(shader, "Find", 1);
+        ca.ctor = pick(material, ".ctor", 1, "Shader");
+        ca.setColor = pick(material, "SetColor", 2, "String");
+        ca.setInt = pick(material, "SetInt", 2, "String");
+        ca.getShared = method(renderer, "get_sharedMaterials", 0);
+        ca.setShared = method(renderer, "set_sharedMaterials", 1);
+        ca.getChildren = pick(component, "GetComponentsInChildren", 1, "System.Type");
+        ca.destroy = method(object, "Destroy", 1);
+        ca.setFlags = method(object, "set_hideFlags", 1);
+        ca.ready = ca.find && ca.ctor && ca.setColor && ca.setInt && ca.getShared && ca.setShared && ca.getChildren && ca.destroy;
+    }
+
     void (*old_Input)(void*, void*, float, float, void*);
     void hook_Input(void* self, void* input, float a, float b, void* method) {
         if (input && localPlayer && Ptr(localPlayer, oMovement) == self) {
@@ -543,6 +595,7 @@ namespace {
             }
         }
         if (localPlayer && oWeaponry) { TRACE_ONCE("weapon: enter"); WeaponMods(); KeepAmmo(); TRACE_ONCE("weapon: ok"); }
+        ChamsTick();
         int best = cfg.silent ? BestTarget(list) : -1;
         if (best >= 0) list[best].draw.target = true;
         std::lock_guard<std::mutex> g(lock);
@@ -649,6 +702,10 @@ namespace Esp {
     void ModsDebug(char* out, int size) {
         snprintf(out, size, "ammo 0x%zx (0 = shoot %d times), strafe %s %d",
                  oMagazine, kAmmoProbes, old_Air ? "ok" : "off", airTicks);
+    }
+
+    void ChamsDebug(char* out, int size) {
+        snprintf(out, size, "chams %s, renderers %zu, errors %d", ca.ready ? "ok" : "off", painted.size(), chamsErrors);
     }
 
     std::vector<Bot> Snapshot() {
@@ -804,6 +861,9 @@ namespace Esp {
             Trace("install: hooking get_position");
             DobbyHook(*(void**)mPosition, (void*)hook_Position, (void**)&old_Position);
         } else Trace("install: bot aim rva mismatch");
+        ChamsInstall(sym, klass, method, (void* (*)(void*))sym("il2cpp_class_get_type"),
+                     (void* (*)(void*))sym("il2cpp_type_get_object"));
+        Trace(ca.ready ? "install: chams ok" : "install: chams methods missing");
         void* mover = klass("bbb");                      // FILL: its namespace in spaces[] if the menu says "strafe off"
         void* air = mover ? method(mover, "ovv", 4) : nullptr;
         if (air && movementSize && mRight && mForward) {
