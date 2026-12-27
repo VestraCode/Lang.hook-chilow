@@ -54,25 +54,32 @@ bool  HandleInputEvent(JNIEnv *env, int motionEvent, int x, int y, int p) {
     return true;
 }
 
-bool (*old_nativeInjectEvent )(JNIEnv*, jobject ,jobject event);
-bool hook_nativeInjectEvent(JNIEnv* env, jobject instance,jobject event){
-    jclass MotionEvent = env->FindClass(("android/view/MotionEvent"));
-    if(!MotionEvent){
-        LOGI("Can't find MotionEvent!");
-    }
+// menu window rect, written by the render thread
+static std::atomic<float> gMenuX0{0}, gMenuY0{0}, gMenuX1{0}, gMenuY1{0};
 
-    if(!env->IsInstanceOf(event, MotionEvent)){
-        return old_nativeInjectEvent(env, instance, event);
+// newer Unity declares nativeInjectEvent(InputEvent, int), older one without the int:
+// forwarding the extra register is correct for both
+jboolean (*old_nativeInjectEvent)(JNIEnv*, jobject, jobject, jint);
+jboolean hook_nativeInjectEvent(JNIEnv* env, jobject instance, jobject event, jint extra) {
+    jclass MotionEvent = env->FindClass("android/view/MotionEvent");
+    if (!env->IsInstanceOf(event, MotionEvent)) {
+        env->DeleteLocalRef(MotionEvent);
+        return old_nativeInjectEvent(env, instance, event, extra);
     }
-    jmethodID id_getAct = env->GetMethodID(MotionEvent, ("getActionMasked"), ("()I"));
-    jmethodID id_getX = env->GetMethodID(MotionEvent, ("getX"), ("()F"));
-    jmethodID id_getY = env->GetMethodID(MotionEvent, ("getY"), ("()F"));
-    jmethodID id_getPs = env->GetMethodID(MotionEvent, ("getPointerCount"), ("()I"));
-    HandleInputEvent(env, env->CallIntMethod(event, id_getAct),env->CallFloatMethod(event, id_getX), env->CallFloatMethod(event, id_getY), env->CallIntMethod(event, id_getPs));
-    if (!ImGui::GetIO().MouseDownOwnedUnlessPopupClose[0]){
-        return old_nativeInjectEvent(env, instance, event);
-    }
-    return false;
+    jmethodID getAct = env->GetMethodID(MotionEvent, "getActionMasked", "()I");
+    jmethodID getX = env->GetMethodID(MotionEvent, "getX", "()F");
+    jmethodID getY = env->GetMethodID(MotionEvent, "getY", "()F");
+    jmethodID getCount = env->GetMethodID(MotionEvent, "getPointerCount", "()I");
+    int action = env->CallIntMethod(event, getAct);
+    float x = env->CallFloatMethod(event, getX), y = env->CallFloatMethod(event, getY);
+    HandleInputEvent(env, action, x, y, env->CallIntMethod(event, getCount));
+    env->DeleteLocalRef(MotionEvent);
+
+    // owner is picked once on the first finger down and kept for the whole gesture
+    static bool menuGesture = false;
+    if (action == 0) menuGesture = x >= gMenuX0 && x <= gMenuX1 && y >= gMenuY0 && y <= gMenuY1;
+    if (menuGesture) return JNI_TRUE;
+    return old_nativeInjectEvent(env, instance, event, extra);
 }
 
 jint (*old_RegisterNatives )(JNIEnv*, jclass, JNINativeMethod*,jint);
@@ -104,6 +111,8 @@ static void DrawOverlay(float w, float h) {
                                    ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings);
     if (ImGui::Button(Esp::enabled ? "bot esp: on" : "bot esp: off", ImVec2(0, 34 * u))) Esp::enabled = !Esp::enabled;
     ImGui::TextUnformatted(Esp::Status());
+    ImVec2 pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+    gMenuX0 = pos.x; gMenuY0 = pos.y; gMenuX1 = pos.x + size.x; gMenuY1 = pos.y + size.y;
     ImGui::End();
     if (!Esp::enabled) return;
 
