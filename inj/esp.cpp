@@ -34,6 +34,7 @@ namespace {
     constexpr size_t kOffHitDistance = 0x1C;        // RaycastHit.m_Distance
     constexpr uint32_t kReapplyMs = 500;            // not more often than this after the game drops tps
     constexpr float kWallGap = 0.30f;
+    constexpr int kWallPower = 10000;               // penetration power while our shot is processed
     constexpr size_t kOffRecoilMult = 0x180;        // GunController
     constexpr size_t kOffAccMult = 0x18C;           // GunController
     constexpr size_t kOffAccAccum = 0x160;          // GunController
@@ -665,6 +666,30 @@ namespace {
         return old_Move(self, motion, method);
     }
 
+    // wall shot: GunParameters is shared by every gun of that type, so it is raised only around our own calls
+    size_t oPenetration = 0;
+    int wallShots = 0;
+    struct Penetration {
+        int* field = nullptr;
+        int saved = 0;
+        explicit Penetration(void* gun) {
+            if (!cfg.wallShot || !oPenetration || !gun || gun != LocalGun()) return;
+            void* params = Ptr(gun, oParams);
+            if (!params) return;
+            field = (int*)((uintptr_t)params + oPenetration);
+            saved = *field;
+            *field = kWallPower;
+        }
+        ~Penetration() { if (field) *field = saved; }
+    };
+
+    // the weapon's per-tick method: covers a hit cast made outside xqw
+    void (*old_Fire)(void*, void*, float, float, void*);
+    void hook_Fire(void* self, void* input, float a, float b, void* method) {
+        Penetration pen(self);
+        old_Fire(self, input, a, b, method);
+    }
+
     void* (*old_Shot)(void*, int, Vector3, Vector3, void*);
     void* hook_Shot(void* self, int a, Vector3 origin, Vector3 aim, void* method) {
         seen++;
@@ -703,6 +728,8 @@ namespace {
         }
         bool own = self && self == LocalGun();
         if (own) KeepAmmo();                        // remember the count before the first shot
+        Penetration pen(self);
+        if (pen.field) wallShots++;
         void* result = old_Shot(self, a, origin, aim, method);
         if (own) KeepAmmo();
         return result;
@@ -737,6 +764,10 @@ namespace Esp {
     void WorldDebug(char* out, int size) {
         snprintf(out, size, "fov %s, sky %s, fog %s, light %s", wa.Fov() ? "ok" : "off", wa.Sky() ? "ok" : "off",
                  wa.Fog() ? "ok" : "off", wa.Ambient() ? "ok" : "off");
+    }
+
+    void WallDebug(char* out, int size) {
+        snprintf(out, size, "wall shot %s, shots %d", oPenetration ? "ok" : "off", wallShots);
     }
 
     std::vector<Bot> Snapshot() {
@@ -913,6 +944,9 @@ namespace Esp {
         else { state = "input not found"; }
 
         void* gun = klass("GunController");
+        void* fire = gun ? method(gun, "wwe", 3) : nullptr;
+        if (gunClass && params && off(params, "_penetrationPower", oPenetration) && fire)
+            DobbyHook(*(void**)fire, (void*)hook_Fire, (void**)&old_Fire);
         void* shot = gun ? method(gun, kShotMethod, 3) : nullptr;
         if (!shot) { state = "shot method not found"; return; }
         Trace("install: hooking shot");
