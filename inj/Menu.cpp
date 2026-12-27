@@ -35,7 +35,7 @@ namespace {
     void Load() {
         if (FILE* f = fopen(ConfigPath(), "rb")) {
             Settings s;
-            if (fread(&s, sizeof(s), 1, f) == 1) { if (s.aimBone < 0 || s.aimBone > 2) s.aimBone = 0; s.thirdPerson = false; if (s.aaMode < 0 || s.aaMode > 2) s.aaMode = 0; cfg = s; }
+            if (fread(&s, sizeof(s), 1, f) == 1) { if (s.aimBone < 0 || s.aimBone > 2) s.aimBone = 0; s.thirdPerson = false; if (s.aaMode < 0 || s.aaMode > 2) s.aaMode = 0; if (s.chamsStyle < 0 || s.chamsStyle > 3) s.chamsStyle = 0; cfg = s; }
             fclose(f);
         }
     }
@@ -153,6 +153,24 @@ void Menu::Draw(float w, float h) {
             char view[96];
             Esp::ViewDebug(view, sizeof(view));
             ImGui::TextUnformatted(view);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("chams")) {
+            ImGui::Checkbox("bots", &cfg.chamsEnemy);
+            ImGui::SameLine();
+            ImGui::ColorEdit3("##c0", cfg.chamsColor, ImGuiColorEditFlags_NoInputs);
+            ImGui::Checkbox("hands", &cfg.chamsHands);
+            ImGui::SameLine();
+            ImGui::ColorEdit3("##c1", cfg.handsColor, ImGuiColorEditFlags_NoInputs);
+            ImGui::Checkbox("weapon", &cfg.chamsWeapon);
+            ImGui::SameLine();
+            ImGui::ColorEdit3("##c2", cfg.weaponColor, ImGuiColorEditFlags_NoInputs);
+            ImGui::Combo("style", &cfg.chamsStyle, "flat\0solid\0glass\0glow\0");
+            ImGui::Checkbox("bots through walls", &cfg.chamsWalls);
+            ImGui::SliderFloat("glass alpha", &cfg.chamsAlpha, 0.1f, 0.9f);
+            char chams[96];
+            Esp::ChamsDebug(chams, sizeof(chams));
+            ImGui::TextUnformatted(chams);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("config")) {
