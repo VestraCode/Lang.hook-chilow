@@ -15,6 +15,8 @@ struct Settings {
     int aaMode = 0;                                 // 0 static, 1 jitter, 2 spin
     float aaAngle = 180.0f, aaPitch = 45.0f, aaSpin = 720.0f;
     float jumpSpeed = 4.5f, gravity = 14.0f;
+    bool noSpread = false, infAmmo = false, airStrafe = false, tpsButton = true;
+    float strafeSpeed = 7.0f, strafeAccel = 1.0f;
     float fov = 0.20f;                              // radius as a fraction of screen height
     float color[3] = { 0.55f, 0.35f, 1.0f };
 };
