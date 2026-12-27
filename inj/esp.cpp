@@ -448,6 +448,26 @@ namespace {
     }
 
 #include "chams.inl"
+#include "world.inl"
+
+    template <class Sym, class Klass>
+    void WorldInstall(Sym sym, Klass klass, void* (*method)(void*, const char*, int)) {
+        if (void* camera = klass("Camera")) {
+            wa.getFov = method(camera, "get_fieldOfView", 0);    wa.setFov = method(camera, "set_fieldOfView", 1);
+            wa.getFlags = method(camera, "get_clearFlags", 0);   wa.setFlags = method(camera, "set_clearFlags", 1);
+            wa.getBack = method(camera, "get_backgroundColor", 0); wa.setBack = method(camera, "set_backgroundColor", 1);
+        }
+        auto resolve = (void* (*)(const char*))sym("il2cpp_resolve_icall");
+        if (!resolve) return;
+#define ICALL(field, name) wa.field = (decltype(wa.field))resolve("UnityEngine.RenderSettings::" name)
+        ICALL(getFog, "get_fog");                       ICALL(setFog, "set_fog");
+        ICALL(getFogMode, "get_fogMode");               ICALL(setFogMode, "set_fogMode");
+        ICALL(getFogStart, "get_fogStartDistance");     ICALL(setFogStart, "set_fogStartDistance");
+        ICALL(getFogEnd, "get_fogEndDistance");         ICALL(setFogEnd, "set_fogEndDistance");
+        ICALL(getFogColor, "get_fogColor_Injected");    ICALL(setFogColor, "set_fogColor_Injected");
+        ICALL(getAmbient, "get_ambientLight_Injected"); ICALL(setAmbient, "set_ambientLight_Injected");
+#undef ICALL
+    }
 
     // il2cpp exports and Unity methods for chams
     template <class Sym, class Klass>
@@ -560,6 +580,7 @@ namespace {
         if (localPlayer && (!alive.count(localPlayer) || now - alive[localPlayer] > kStaleMs)) localPlayer = nullptr;
         ThirdPerson();                              // move the camera first, esp projects from it
         AntiAim();
+        WorldTick();
         if (CameraPosition(camera, eye) && Value(mWidth, nullptr, width) && Value(mHeight, nullptr, height) && height > 0) {
             for (auto it = alive.begin(); it != alive.end();)
                 if (now - it->second > kStaleMs) it = alive.erase(it); else ++it;
@@ -711,6 +732,11 @@ namespace Esp {
     void ChamsDebug(char* out, int size) {
         if (!ca.ready) snprintf(out, size, "chams off, missing: %s", ca.missing);
         else snprintf(out, size, "chams ok, renderers %zu, errors %d", painted.size(), chamsErrors);
+    }
+
+    void WorldDebug(char* out, int size) {
+        snprintf(out, size, "fov %s, sky %s, fog %s, light %s", wa.Fov() ? "ok" : "off", wa.Sky() ? "ok" : "off",
+                 wa.Fog() ? "ok" : "off", wa.Ambient() ? "ok" : "off");
     }
 
     std::vector<Bot> Snapshot() {
@@ -873,6 +899,7 @@ namespace Esp {
         const char* ammo[4] = { "xqa", "xqb", "xqc", "xqd" };    // get, set magazine; get, set reserve
         for (int i = 0; i < 4 && gunClass; i++)
             (i % 2 ? mAmmoSet : mAmmoGet)[i / 2] = method(gunClass, ammo[i], i % 2);
+        WorldInstall(sym, klass, method);
         void* mover = klass("bbb");
         void* air = mover ? method(mover, "ovv", 4) : nullptr;
         if (air && movement && off(movement, "cfvo", oMover) && mRight && mForward) {
