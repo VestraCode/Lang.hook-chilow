@@ -70,11 +70,17 @@ jboolean hook_nativeInjectEvent(JNIEnv* env, jobject instance, jobject event, ji
     int action = env->CallIntMethod(event, getAct);
     float x = env->CallFloatMethod(event, getX), y = env->CallFloatMethod(event, getY);
     HandleInputEvent(env, action, x, y, env->CallIntMethod(event, getCount));
+    // a second finger on AJ while the first one is moving
+    if (action == 5) {
+        int index = env->CallIntMethod(event, env->GetMethodID(MotionEvent, "getActionIndex", "()I"));
+        jmethodID atX = env->GetMethodID(MotionEvent, "getX", "(I)F"), atY = env->GetMethodID(MotionEvent, "getY", "(I)F");
+        Menu::Jump(env->CallFloatMethod(event, atX, index), env->CallFloatMethod(event, atY, index));
+    }
     env->DeleteLocalRef(MotionEvent);
 
     // owner is picked once on the first finger down and kept for the whole gesture
     static bool menuGesture = false;
-    if (action == 0) menuGesture = Menu::Hit(x, y);
+    if (action == 0) { menuGesture = Menu::Hit(x, y); Menu::Jump(x, y); }
     if (menuGesture) return JNI_TRUE;
     return old_nativeInjectEvent(env, instance, event, extra);
 }
