@@ -23,6 +23,11 @@ struct Settings {
     float chamsColor[3] = { 1.0f, 0.2f, 0.3f }, handsColor[3] = { 0.2f, 0.9f, 1.0f }, weaponColor[3] = { 1.0f, 0.8f, 0.1f };
     float fov = 0.20f;                              // radius as a fraction of screen height
     float color[3] = { 0.55f, 0.35f, 1.0f };
+    bool headDot = false, boxFill = false, rainbow = false;
+    bool worldFov = false, sky = false, fog = false, ambient = false, crosshair = false, watermark = true;
+    float fovValue = 90.0f, fogStart = 10.0f, fogEnd = 80.0f, night = 0.0f, crossSize = 8.0f, crossGap = 4.0f;
+    float skyColor[3] = { 0.10f, 0.05f, 0.22f }, fogColor[3] = { 0.45f, 0.30f, 0.65f };
+    float ambientColor[3] = { 0.55f, 0.50f, 0.85f }, crossColor[3] = { 0.2f, 1.0f, 0.4f };
 };
 extern Settings cfg;
 
