@@ -54,9 +54,6 @@ bool  HandleInputEvent(JNIEnv *env, int motionEvent, int x, int y, int p) {
     return true;
 }
 
-// menu window rect, written by the render thread
-static std::atomic<float> gMenuX0{0}, gMenuY0{0}, gMenuX1{0}, gMenuY1{0};
-
 // newer Unity declares nativeInjectEvent(InputEvent, int), older one without the int:
 // forwarding the extra register is correct for both
 jboolean (*old_nativeInjectEvent)(JNIEnv*, jobject, jobject, jint);
@@ -77,7 +74,7 @@ jboolean hook_nativeInjectEvent(JNIEnv* env, jobject instance, jobject event, ji
 
     // owner is picked once on the first finger down and kept for the whole gesture
     static bool menuGesture = false;
-    if (action == 0) menuGesture = x >= gMenuX0 && x <= gMenuX1 && y >= gMenuY0 && y <= gMenuY1;
+    if (action == 0) menuGesture = Menu::Hit(x, y);
     if (menuGesture) return JNI_TRUE;
     return old_nativeInjectEvent(env, instance, event, extra);
 }
@@ -100,32 +97,6 @@ jint hook_RegisterNatives(JNIEnv* env, jclass destinationClass, JNINativeMethod*
 static std::atomic<int> gFrames{0};
 static constexpr int kWarmupFrames = 300;
 
-// ---------------- overlay ----------------
-static constexpr ImU32 kBoxColor = IM_COL32(150, 110, 255, 255);
-static constexpr float kBoxThickness = 2.0f;
-
-static void DrawOverlay(float w, float h) {
-    float u = h / 540.0f;
-    ImGui::SetNextWindowPos(ImVec2(10 * u, 10 * u), ImGuiCond_FirstUseEver);
-    ImGui::Begin("##esp", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                                   ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings);
-    if (ImGui::Button(Esp::enabled ? "bot esp: on" : "bot esp: off", ImVec2(0, 34 * u))) Esp::enabled = !Esp::enabled;
-    ImGui::TextUnformatted(Esp::Status());
-    ImVec2 pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
-    gMenuX0 = pos.x; gMenuY0 = pos.y; gMenuX1 = pos.x + size.x; gMenuY1 = pos.y + size.y;
-    ImGui::End();
-    if (!Esp::enabled) return;
-
-    ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    for (const Esp::Box& b : Esp::Snapshot()) {
-        float height = (b.feetY - b.headY) * h;
-        if (height <= 0.0f) continue;
-        float x = b.x * w, half = height * 0.25f;
-        dl->AddRect(ImVec2(x - half, b.headY * h - height * 0.1f), ImVec2(x + half, b.feetY * h), kBoxColor, 0.0f, 0, kBoxThickness * u);
-    }
-}
-
-// ---------------- egl ----------------
 static EGLBoolean (*old_eglSwapBuffers)(EGLDisplay, EGLSurface);
 static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
     EGLint w = 0, h = 0;
@@ -161,7 +132,7 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
-    DrawOverlay((float)w, (float)h);
+    Menu::Draw((float)w, (float)h);
     ImGui::Render();
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     return old_eglSwapBuffers(dpy, surf);
