@@ -96,6 +96,7 @@ namespace Esp {
 #define API(var, name, ret, ...) auto var = (ret (*)(__VA_ARGS__))sym(name); if (!var) { state = "no export: " name; return; }
         API(domain, "il2cpp_domain_get", void*)
         API(attach, "il2cpp_thread_attach", void*, void*)
+        API(detach, "il2cpp_thread_detach", void, void*)
         API(assemblies, "il2cpp_domain_get_assemblies", void**, void*, size_t*)
         API(image, "il2cpp_assembly_get_image", void*, void*)
         API(fromName, "il2cpp_class_from_name", void*, void*, const char*, const char*)
@@ -105,7 +106,8 @@ namespace Esp {
         API(invoke, "il2cpp_runtime_invoke", void*, void*, void*, void**, void**)
 #undef API
         Invoke = invoke;
-        attach(domain());
+        // detach on every exit path: an attached thread that just dies takes the game with it
+        struct Attached { void* thread; void (*detach)(void*); ~Attached() { detach(thread); } } guard{ attach(domain()), detach };
         size_t n = 0;
         void** list = assemblies(domain(), &n);
         auto klass = [&](const char* name, const char* const* spaces) -> void* {
