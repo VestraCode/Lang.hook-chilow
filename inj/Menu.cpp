@@ -109,10 +109,8 @@ void Menu::Draw(float w, float h) {
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("player")) {
-            ImGui::Checkbox("infinite ammo", &cfg.infAmmo);
             ImGui::Checkbox("no recoil", &cfg.noRecoil);
             ImGui::Checkbox("bhop (hold jump)", &cfg.bhop);
-            ImGui::Checkbox("air jump (tap jump in the air)", &cfg.airJump);
             ImGui::SliderFloat("bhop speed", &cfg.bhopSpeed, 5.0f, 20.0f);
             ImGui::SliderFloat("jump", &cfg.jumpSpeed, 2.0f, 9.0f);
             ImGui::SliderFloat("gravity", &cfg.gravity, 6.0f, 25.0f);
