@@ -1,5 +1,5 @@
 // Bot-only ESP and silent aim (both see only players that own a BotPlayerController) plus local player mods.
-// Everything is resolved by name through the il2cpp API, no RVAs.
+// Resolved by name through the il2cpp API; the few RVAs below are verified against the binary before use.
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -23,11 +23,26 @@ namespace {
     constexpr const char* kBotField = "<cfiy>k__BackingField";
     constexpr const char* kTeamField = "<cfio>k__BackingField";
     constexpr const char* kShotMethod = "xqw";      // cfo GunController.xqw(int, Vector3, Vector3)
+
+    // dump 2.07F1
+    constexpr uintptr_t kRvaSetTps = 0x42B9440;     // PlayerController.SetTPSView()
+    constexpr uintptr_t kRvaSetFps = 0x42BA1A8;     // PlayerController.SetFPSView()
+    constexpr uintptr_t kRvaBotAimRet = 0x4223818;  // dhs.bfgo: LR after bl Transform.get_position
+    constexpr size_t kOffTpsMask = 0x68;            // PlayerController: tps collision mask
+    constexpr size_t kOffRoot = 0xA0;               // PlayerController: root Transform
+    constexpr size_t kOffBipedMap = 0x120;          // PlayerController: BipedMap read by bot aim
+    constexpr size_t kOffHitDistance = 0x1C;        // RaycastHit.m_Distance
+    constexpr size_t kOffViewState = 0;             // FILL: int view state field (2 = tps), "class PlayerController" in dump.cs
+    constexpr float kWallGap = 0.30f;
+    constexpr float kCamSmooth = 0.35f;
     // order matters: menu.cpp links these by index
     constexpr const char* kBoneNames[Esp::kBones] = {
         "Head", "Neck", "Spine1", "Hip",
         "LeftUpperarm", "LeftForearm", "LeftHand", "RightUpperarm", "RightForearm", "RightHand",
         "LeftUpLeg", "LeftLeg", "LeftFoot", "RightUpLeg", "RightLeg", "RightFoot" };
+    // the rest of the rig: bot aim may pick these too
+    constexpr const char* kExtraBones[] = { "Spine", "Spine2", "LeftShoulder", "RightShoulder", "LeftToeBase", "RightToeBase" };
+    constexpr int kExtra = sizeof(kExtraBones) / sizeof(kExtraBones[0]);
 
     struct Vector3 { float x, y, z; };
     Vector3 Sub(Vector3 a, Vector3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
@@ -40,18 +55,17 @@ namespace {
     void* (*ClassOf)(void*);
     bool (*IsA)(void*, void*);
     void* gunClass;
-    size_t oWeaponry, oWeapon, oMagazine, oReserve, oParams, oRecoil, oHorizontal, oVertical, oKick, oMovement, oController;
-    size_t oBot, oTeam, oBiped, oBone[Esp::kBones];
+    size_t oWeaponry, oWeapon, oParams, oRecoil, oHorizontal, oVertical, oKick, oMovement, oController;
+    size_t oHolder, oTeam2, oBot, oTeam, oBiped, oBone[Esp::kBones];
 
     std::mutex lock;
     std::vector<Target> bots;                        // rebuilt every frame
     uint32_t published = 0;
     std::map<void*, uint32_t> alive;                 // game thread only
     void* localPlayer = nullptr;
-    uint32_t localSeen = 0;
     std::atomic<int> localTeam{-1}, seen{0}, redirected{0};
-    bool jumpHeld = false, jumpPress = false, flagA = false, flagB = false;
-    int moves = 0, inputs = 0, ammoLeft = -1;
+    bool jumpHeld = false, flagA = false, flagB = false;
+    int moves = 0, inputs = 0, guns = 0;
     void *mFind, *tManager, *manager;
     size_t oLocal, oInputA, oInputB;
     const char* state = "waiting";
@@ -92,13 +106,19 @@ namespace {
         return transform && Value(mPosition, transform, pos);
     }
 
+    // two team fields in PlayerController: the second one is used when the first is empty
+    int Team(void* player) {
+        int team = *(uint8_t*)((uintptr_t)player + oTeam);
+        return team ? team : *(uint8_t*)((uintptr_t)player + oTeam2);
+    }
+
     bool Enemy(const Target& t) { return !cfg.teamCheck || t.team != localTeam; }
 
     // game thread, after the cameras have moved
     bool Sample(void* player, void* camera, Vector3 eye, float aspect, Target& t) {
         void* biped = Ptr(player, oBiped);
         if (!biped) return false;
-        t.team = *(uint8_t*)((uintptr_t)player + oTeam);
+        t.team = Team(player);
         t.fromCenter = 1e9f;
         for (int i = 0; i < Esp::kBones; i++) {
             if (!cfg.skeleton && i > 2 && i != 12 && i != 15) continue;
@@ -124,22 +144,11 @@ namespace {
     }
 
     void WeaponMods() {
-        static std::map<void*, std::pair<short, short>> ammo;
         static std::map<void*, Vector3> recoil;                     // original values
         void* weaponry = Ptr(localPlayer, oWeaponry);
         void* gun = weaponry ? Ptr(weaponry, oWeapon) : nullptr;
-        ammoLeft = -1;
         if (!gun || !IsA(gunClass, ClassOf(gun))) return;           // knife, grenade
-        ammoLeft = *(short*)((uintptr_t)gun + oMagazine);
-        if (cfg.infAmmo) {
-            short& magazine = *(short*)((uintptr_t)gun + oMagazine);
-            short& reserve = *(short*)((uintptr_t)gun + oReserve);
-            auto& top = ammo[gun];
-            if (magazine > top.first) top.first = magazine;
-            if (reserve > top.second) top.second = reserve;
-            magazine = top.first;
-            reserve = top.second;
-        }
+        guns++;
         void* params = Ptr(gun, oParams);
         void* r = params ? Ptr(params, oRecoil) : nullptr;
         if (!r) return;
@@ -187,43 +196,151 @@ namespace {
         }
     }
 
-    // the game's own view switch; names are obfuscated, so the pair is picked in the menu
-    void *mView[4][2], *mGetEuler, *mSetEuler;
+    void *mSetPosition, *mForward, *mRight, *mGetEuler, *mSetEuler, *mLinecast;
+    void (*SetTps)(void*, void*);
+    void (*SetFps)(void*, void*);
+    uintptr_t il2cppBase = 0;
+    size_t oExtra[kExtra];
+
+    // the game's own view switch, then our camera behind the shoulder
     void ThirdPerson() {
         static void* player = nullptr;
-        static bool applied = false;
-        static int used = 0;
-        if (player != localPlayer) { player = localPlayer; applied = false; }
-        if (cfg.thirdPerson == applied) return;
-        if (cfg.thirdPerson) used = cfg.tpsMethod;
-        bool on = cfg.thirdPerson;
-        if (used < 2) { if (void* m = mView[used][on ? 0 : 1]) Call(m, localPlayer); }
-        else if (void* m = mView[used][0]) Call(m, localPlayer, &on);
-        applied = on;
+        static bool applied = false, smoothing = false;
+        static float eyeHeight = -1;
+        static Vector3 smooth;
+        if (player != localPlayer) { player = localPlayer; applied = smoothing = false; eyeHeight = -1; }   // respawn, new match
+        if (!localPlayer || !SetTps || !SetFps) return;
+        if (!cfg.thirdPerson) {
+            if (applied) { SetFps(localPlayer, nullptr); applied = smoothing = false; eyeHeight = -1; }
+            return;
+        }
+        bool lost = kOffViewState && *(int*)((uintptr_t)localPlayer + kOffViewState) != 2;
+        if (!applied || lost) { SetTps(localPlayer, nullptr); applied = true; }
+
+        void* camera = Call(mMainCamera, nullptr);
+        void* cam = camera ? Call(mTransform, camera) : nullptr;
+        void* root = Ptr(localPlayer, kOffRoot);
+        Vector3 base, forward;
+        if (!cam || !root || !Value(mPosition, root, base) || !Value(mForward, cam, forward)) return;
+
+        // pivot = root + smoothed eye height, so the animation doesn't shake the camera
+        float height = 1.55f;
+        void* biped = Ptr(localPlayer, oBiped);
+        void* head = biped ? Ptr(biped, oBone[0]) : nullptr;
+        Vector3 h;
+        if (head && Value(mPosition, head, h) && h.y - base.y > 0.3f && h.y - base.y < 3.0f) height = h.y - base.y;
+        eyeHeight = eyeHeight < 0 ? height : eyeHeight + (height - eyeHeight) * 0.18f;
+        Vector3 pivot = { base.x, base.y + eyeHeight, base.z };
+
+        float dist = cfg.tpsDistance;
+        int mask = *(int*)((uintptr_t)localPlayer + kOffTpsMask);
+        if (cfg.tpsWalls && mLinecast && mask) {
+            Vector3 end = { pivot.x - forward.x * dist, pivot.y - forward.y * dist, pivot.z - forward.z * dist };
+            alignas(16) uint8_t hit[0x40] = {};
+            void* args[4] = { &pivot, &end, hit, &mask };
+            void* exc = nullptr;
+            void* boxed = Invoke(mLinecast, nullptr, args, &exc);
+            if (!exc && boxed && *(bool*)((char*)boxed + 0x10)) {
+                float d = *(float*)(hit + kOffHitDistance);
+                if (d > 0 && d < dist) dist = fmaxf(d - kWallGap, 0.25f);
+            }
+        }
+        Vector3 pos = { pivot.x - forward.x * dist, pivot.y - forward.y * dist, pivot.z - forward.z * dist };
+        if (smoothing && Length(Sub(pos, smooth)) < 3.0f)      // teleport / respawn snaps
+            pos = { smooth.x + (pos.x - smooth.x) * kCamSmooth, smooth.y + (pos.y - smooth.y) * kCamSmooth,
+                    smooth.z + (pos.z - smooth.z) * kCamSmooth };
+        smooth = pos;
+        smoothing = true;
+        Call(mSetPosition, cam, &pos);
     }
 
-    // turns the local model, the camera stays where it is
+    // ---- anti aim (bots only): bot aim reads a rotated copy of our bones, hitboxes stay ----
+    float aaYaw = 0;                                 // current fake offset, degrees
+    float aaShown = 0;                               // yaw physically applied to the visible model
+    std::atomic<int> botReads{0}, spoofed{0};
+
     void AntiAim() {
         static void* model = nullptr;
+        static void* owner = nullptr;
         static Vector3 original;
-        static float spin = 0;
-        static bool flip = false;
+        if (owner != localPlayer) { owner = localPlayer; model = nullptr; aaShown = 0; }
+        uint32_t now = NowMs();
+        if (!cfg.antiAim) aaYaw = 0;
+        else if (cfg.aaMode == 0) aaYaw = cfg.aaAngle;
+        else if (cfg.aaMode == 1) aaYaw = (now / 80) & 1 ? cfg.aaAngle : -cfg.aaAngle;
+        else aaYaw = fmodf(now * 0.001f * cfg.aaSpin, 360.0f);
+        if (!localPlayer) return;
+
+        // visible model turns only in third person, in first person the biped is the arms
         void* biped = Ptr(localPlayer, oBiped);
         void* transform = biped && mGetEuler && mSetEuler ? Call(mTransform, biped) : nullptr;
         if (!transform) return;
-        if (!cfg.antiAim) {
-            if (model == transform) { Call(mSetEuler, transform, &original); model = nullptr; }
+        if (!cfg.antiAim || !cfg.aaVisual || !cfg.thirdPerson) {
+            if (model == transform) Call(mSetEuler, transform, &original);
+            model = nullptr;
+            aaShown = 0;
             return;
         }
         if (model != transform) {
             if (!Value(mGetEuler, transform, original)) return;
             model = transform;
         }
-        flip = !flip;
-        spin = fmodf(spin + 25.0f, 360.0f);
         Vector3 euler = original;
-        euler.y += cfg.aaMode == 0 ? 180.0f : cfg.aaMode == 1 ? (flip ? 90.0f : -90.0f) : spin;
+        euler.y += aaYaw;
         Call(mSetEuler, transform, &euler);
+        aaShown = aaYaw;
+    }
+
+    // Rodrigues, axis is unit length
+    Vector3 Rotate(Vector3 v, Vector3 k, float degrees) {
+        float r = degrees * 0.0174532925f, c = cosf(r), s = sinf(r);
+        float dot = (k.x * v.x + k.y * v.y + k.z * v.z) * (1 - c);
+        return { v.x * c + (k.y * v.z - k.z * v.y) * s + k.x * dot,
+                 v.y * c + (k.z * v.x - k.x * v.z) * s + k.y * dot,
+                 v.z * c + (k.x * v.y - k.y * v.x) * s + k.z * dot };
+    }
+
+    Vector3 (*old_Position)(void*, void*);
+    Vector3 hook_Position(void* self, void* method) {
+        uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+        Vector3 real = old_Position(self, method);
+        if (caller != il2cppBase + kRvaBotAimRet) return real;     // hit registration, esp, everything else
+        botReads++;
+        if (!cfg.antiAim || !localPlayer || !self) return real;
+        void* map = Ptr(localPlayer, kOffBipedMap);
+        if (!map) return real;
+        bool ours = false;
+        for (int i = 0; i < Esp::kBones && !ours; i++) ours = Ptr(map, oBone[i]) == self;
+        for (int i = 0; i < kExtra && !ours; i++) ours = oExtra[i] && Ptr(map, oExtra[i]) == self;
+        if (!ours) return real;
+        void* hip = Ptr(map, oBone[3]);
+        void* root = Ptr(localPlayer, kOffRoot);
+        if (!hip || !root) return real;
+        Vector3 pivot = old_Position(hip, nullptr), right;
+        if (!Value(mRight, root, right)) return real;
+        // model already turned: hitboxes moved with it, so bots get the unturned body
+        float yaw = aaShown != 0 ? -aaShown : aaYaw;
+        Vector3 local = Rotate(Sub(real, pivot), right, cfg.aaPitch);      // lean: yaw alone barely moves the head
+        local = Rotate(local, { 0, 1, 0 }, yaw);
+        spoofed++;
+        return { pivot.x + local.x, pivot.y + local.y, pivot.z + local.z };
+    }
+
+    // true if `rva` is the body of a parameterless method of this class (guards against a game update)
+    void* MethodAt(void* klass, uintptr_t rva, void* (*getMethods)(void*, void**), uint32_t (*paramCount)(void*)) {
+        void* it = nullptr;
+        while (void* m = getMethods(klass, &it))
+            if (*(uintptr_t*)m == il2cppBase + rva && paramCount(m) == 0) return (void*)(il2cppBase + rva);
+        return nullptr;
+    }
+
+    // the bot aim call site must still be `bl Transform.get_position`
+    bool BotAimSite(void* target) {
+        uintptr_t at = il2cppBase + kRvaBotAimRet - 4;
+        uint32_t insn = *(uint32_t*)at;
+        if ((insn >> 26) != 0x25) return false;
+        int64_t imm = (int64_t)((uint64_t)(insn & 0x03FFFFFF) << 38) >> 38;
+        return at + imm * 4 == (uintptr_t)target;
     }
 
     void (*old_Input)(void*, void*, float, float, void*);
@@ -233,7 +350,6 @@ namespace {
             flagA = *(bool*)((uintptr_t)input + oInputA);
             flagB = *(bool*)((uintptr_t)input + oInputB);
             bool held = cfg.swapJumpFlag ? flagB : flagA;
-            if (held && !jumpHeld) jumpPress = true;
             jumpHeld = held;
             SpeedParams(self);
         }
@@ -249,34 +365,40 @@ namespace {
         void* camera;
         Vector3 eye;
         int width = 0, height = 0;
+        if (localPlayer && (!alive.count(localPlayer) || now - alive[localPlayer] > kStaleMs)) localPlayer = nullptr;
+        ThirdPerson();                              // move the camera first, esp projects from it
+        AntiAim();
         if (CameraPosition(camera, eye) && Value(mWidth, nullptr, width) && Value(mHeight, nullptr, height) && height > 0) {
+            for (auto it = alive.begin(); it != alive.end();)
+                if (now - it->second > kStaleMs) it = alive.erase(it); else ++it;
+
+            // who is "me": PlayerManager, else whoever's camera holder sits at the camera.
+            // the bot field alone is not enough, the local player must never end up in the list
             void* mine = ManagerLocal();
-            float nearest = 1e9f;
-            for (auto it = alive.begin(); it != alive.end();) {
-                if (now - it->second > kStaleMs) { it = alive.erase(it); continue; }
-                void* player = (it++)->first;
-                if (player == mine || !Ptr(player, oBot)) {   // ourselves and humans are never stored
-                    void* biped = Ptr(player, oBiped);
-                    void* head = biped ? Ptr(biped, oBone[0]) : nullptr;
-                    Vector3 pos;
-                    float d = head && Value(mPosition, head, pos) ? Length(Sub(pos, eye)) : 1e8f;
-                    // without the manager: the closest non-bot to the camera
-                    if (player == mine || (!mine && d < nearest)) {
-                        nearest = d;
-                        localPlayer = player;
-                        localSeen = now;
-                        localTeam = *(uint8_t*)((uintptr_t)player + oTeam);
-                    }
-                    continue;
-                }
+            void* nearPlayer = nullptr;
+            float nearest = 0.7f;
+            for (auto& it : alive) {
+                void* holder = Ptr(it.first, oHolder);
+                Vector3 pos;
+                if (!holder || !Value(mPosition, holder, pos)) continue;
+                float d = Length(Sub(pos, eye));
+                if (d < nearest) { nearest = d; nearPlayer = it.first; }
+            }
+            if (mine && alive.count(mine)) localPlayer = mine;
+            else if (nearPlayer && !cfg.thirdPerson) localPlayer = nearPlayer;
+            else if (!alive.count(localPlayer)) localPlayer = nullptr;
+            if (localPlayer) localTeam = Team(localPlayer);
+
+            for (auto& it : alive) {
+                void* player = it.first;
+                if (player == localPlayer || !Ptr(player, oBot)) continue;   // me and humans
                 TRACE_ONCE("frame: first bot");
                 Target t = {};
-                if (Sample(player, camera, eye, (float)width / height, t)) list.push_back(t);
+                // a head inside the camera is our own body, whatever the detection says
+                if (Sample(player, camera, eye, (float)width / height, t) && t.draw.distance > 0.4f) list.push_back(t);
             }
         }
-        if (localPlayer && now - localSeen > kStaleMs) localPlayer = nullptr;
         if (localPlayer && oWeaponry) { TRACE_ONCE("weapon: enter"); WeaponMods(); TRACE_ONCE("weapon: ok"); }
-        if (localPlayer) { ThirdPerson(); AntiAim(); }
         int best = cfg.silent ? BestTarget(list) : -1;
         if (best >= 0) list[best].draw.target = true;
         std::lock_guard<std::mutex> g(lock);
@@ -308,9 +430,7 @@ namespace {
             Value(mDeltaTime, nullptr, dt);
             moves++;
             if (last != self) { last = self; jumping = false; }
-            bool air = cfg.airJump && jumpPress && !grounded;
-            jumpPress = false;
-            if (air || (cfg.bhop && jumpHeld && grounded && !(jumping && vertical > 0))) {
+            if (cfg.bhop && jumpHeld && grounded && !(jumping && vertical > 0)) {
                 vertical = cfg.jumpSpeed;
                 jumping = true;
             } else if (jumping && grounded && vertical <= 0) jumping = false;
@@ -329,7 +449,14 @@ namespace {
         TRACE_ONCE("shot: enter");
         void* camera;
         Vector3 eye;
-        if (cfg.silent && CameraPosition(camera, eye) && Length(Sub(origin, eye)) < kLocalRadius) {
+        bool mine = false;
+        if (cfg.silent && CameraPosition(camera, eye)) mine = Length(Sub(origin, eye)) < kLocalRadius;
+        if (cfg.silent && !mine && cfg.thirdPerson && localPlayer) {     // camera is behind us, compare with the eye holder
+            void* holder = Ptr(localPlayer, oHolder);
+            Vector3 pos;
+            mine = holder && Value(mPosition, holder, pos) && Length(Sub(origin, pos)) < kLocalRadius;
+        }
+        if (mine) {
             Vector3 target;
             bool found = false;
             {
@@ -362,8 +489,13 @@ namespace Esp {
     int ShotsRedirected() { return redirected; }
 
     void Debug(char* out, int size) {
-        snprintf(out, size, "local %s, move %d, input %d (%d %d), ammo %d",
-                 localPlayer ? "yes" : "no", moves, inputs, flagA, flagB, ammoLeft);
+        snprintf(out, size, "local %s, team %d, move %d, input %d (%d %d), gun %d",
+                 localPlayer ? "yes" : "no", localTeam.load(), moves, inputs, flagA, flagB, guns);
+    }
+
+    void ViewDebug(char* out, int size) {
+        snprintf(out, size, "tps %s, aa hook %s, bot reads %d, spoofed %d", SetTps && SetFps ? "ok" : "bad rva",
+                 old_Position ? "ok" : "off", botReads.load(), spoofed.load());
     }
 
     std::vector<Bot> Snapshot() {
@@ -375,7 +507,8 @@ namespace Esp {
         return out;
     }
 
-    void Install() {
+    void Install(uintptr_t base) {
+        il2cppBase = base;
         Trace("install: start");
         auto sym = [](const char* name) -> void* {
             SymQuery q = { "libil2cpp.so", name, nullptr, false };
@@ -424,7 +557,7 @@ namespace Esp {
             if (f) out = offset(f);
             return f != nullptr;
         };
-        if (!off(player, kBotField, oBot) || !off(player, kTeamField, oTeam) || !off(player, "_characterBiped", oBiped)) {
+        if (!off(player, kBotField, oBot) || !off(player, kTeamField, oTeam) || !off(player, "<cfjs>k__BackingField", oTeam2) || !off(player, "_mainCameraHolder", oHolder) || !off(player, "_characterBiped", oBiped)) {
             state = "field not found"; return;
         }
         for (int i = 0; i < kBones; i++)
@@ -475,7 +608,7 @@ namespace Esp {
         void* time = klass("Time");
         if (weaponry && weapon && params && recoil &&
             off(player, "<cfja>k__BackingField", oWeaponry) && off(weaponry, "<cfoc>k__BackingField", oWeapon) &&
-            off(weapon, "cluj", oMagazine) && off(weapon, "cluk", oReserve) && off(weapon, "<clvn>k__BackingField", oParams) &&
+            off(weapon, "<clvn>k__BackingField", oParams) &&
             off(params, "_recoilParameters", oRecoil) && off(recoil, "horizontalRange", oHorizontal) &&
             off(recoil, "verticalRange", oVertical) && off(recoil, "cameraDeviationCoeff", oKick)) gunClass = weapon;
         else oWeaponry = 0;
@@ -490,12 +623,28 @@ namespace Esp {
         size_t found = 0;
         if (data && movement && off(data, limits[0], oLimit[0]) && off(data, limits[1], oLimit[1]) &&
             off(data, limits[2], oLimit[2]) && off(movement, "cfvn", found)) oTranslation = found;
-        const char* views[4][2] = { { "obz", "oca" }, { "ocd", "oce" }, { "occ", nullptr }, { "oci", nullptr } };
-        for (int i = 0; i < 4; i++)
-            for (int j = 0; j < 2; j++)
-                mView[i][j] = views[i][j] ? method(player, views[i][j], i < 2 ? 0 : 1) : nullptr;
-        mGetEuler = method(transform, "get_localEulerAngles", 0);
-        mSetEuler = method(transform, "set_localEulerAngles", 1);
+        for (int i = 0; i < kExtra; i++) off(biped, kExtraBones[i], oExtra[i]);
+        mSetPosition = method(transform, "set_position", 1);
+        mForward     = method(transform, "get_forward", 0);
+        mRight       = method(transform, "get_right", 0);
+        mGetEuler    = method(transform, "get_localEulerAngles", 0);
+        mSetEuler    = method(transform, "set_localEulerAngles", 1);
+        void* physics = klass("Physics");
+        if (physics && getMethods && methodName && paramCount && paramType && typeName) {
+            void* it = nullptr;                      // Linecast(Vector3, Vector3, out RaycastHit, int)
+            while (void* m = getMethods(physics, &it))
+                if (!strcmp(methodName(m), "Linecast") && paramCount(m) == 4 &&
+                    strstr(typeName(paramType(m, 2)), "RaycastHit")) mLinecast = m;
+        }
+        if (getMethods && paramCount && mSetPosition && mForward) {
+            SetTps = (void (*)(void*, void*))MethodAt(player, kRvaSetTps, getMethods, paramCount);
+            SetFps = (void (*)(void*, void*))MethodAt(player, kRvaSetFps, getMethods, paramCount);
+        }
+        Trace(SetTps && SetFps ? "install: tps ok" : "install: tps rva mismatch");
+        if (mRight && BotAimSite(*(void**)mPosition)) {
+            Trace("install: hooking get_position");
+            DobbyHook(*(void**)mPosition, (void*)hook_Position, (void**)&old_Position);
+        } else Trace("install: bot aim rva mismatch");
         void* command = klass("bau");                    // movement input: two buttons
         void* input = movement ? method(movement, "nym", 3) : nullptr;
         if (input && command && off(command, "cfwy", oInputA) && off(command, "cfwz", oInputB))
