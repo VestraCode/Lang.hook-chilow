@@ -768,7 +768,7 @@ namespace Esp {
             dl_iterate_phdr(SymVisit, &q);
             return q.out;
         };
-#define API(var, name, ret, ...) auto var = (ret (*)(__VA_ARGS__))sym(name); if (!var) { state = "no export: " name; return; }
+#define API(var, name, ret, ...) auto var = (ret (*)(__VA_ARGS__))sym(name); if (!var) { state = "no export: " name; Trace(state); return; }
         API(domain, "il2cpp_domain_get", void*)
         API(attach, "il2cpp_thread_attach", void*, void*)
         API(detach, "il2cpp_thread_detach", void, void*)
@@ -805,7 +805,7 @@ namespace Esp {
         void* component = klass("Component");
         void* transform = klass("Transform");
         void* screen = klass("Screen");
-        if (!player || !biped || !camera || !component || !transform || !screen) { state = "class not found"; return; }
+        if (!player || !biped || !camera || !component || !transform || !screen) { state = "class not found"; Trace(state); return; }
 
         auto off = [&](void* k, const char* name, size_t& out) {
             void* f = field(k, name);
@@ -815,10 +815,10 @@ namespace Esp {
         if (!off(player, kTeamField, oTeam) ||
             !off(player, "_mainCameraHolder", oHolder) ||
             !off(player, "_characterBiped", oBiped)) {
-            state = "field not found"; return;
+            state = "field not found"; Trace(state); return;
         }
         for (int i = 0; i < kBones; i++)
-            if (!off(biped, kBoneNames[i], oBone[i])) { state = "bone not found"; return; }
+            if (!off(biped, kBoneNames[i], oBone[i])) { state = "bone not found"; Trace(state); return; }
 
         mMainCamera    = method(camera, "get_main", 0);
         mToViewport    = method(camera, "WorldToViewportPoint", 1);
@@ -828,11 +828,11 @@ namespace Esp {
         mHeight        = method(screen, "get_height", 0);
         void* update   = method(player, "Update", 0);
         if (!mMainCamera || !mToViewport || !mTransform || !mPosition || !mWidth || !mHeight || !update) {
-            state = "method not found"; return;
+            state = "method not found"; Trace(state); return;
         }
         void* canvas = klass("Canvas");
         void* frame = canvas ? method(canvas, "SendWillRenderCanvases", 0) : nullptr;
-        if (!frame) { state = "frame method not found"; return; }
+        if (!frame) { state = "frame method not found"; Trace(state); return; }
         Trace("install: hooking update and frame");
         DobbyHook(*(void**)update, (void*)hook_Update, (void**)&old_Update);
         DobbyHook(*(void**)frame, (void*)hook_Frame, (void**)&old_Frame);
@@ -931,7 +931,7 @@ namespace Esp {
         if (gunClass && params && off(params, "_penetrationPower", oPenetration) && fire)
             DobbyHook(*(void**)fire, (void*)hook_Fire, (void**)&old_Fire);
         void* shot = gun ? method(gun, kShotMethod, 3) : nullptr;
-        if (!shot) { state = "shot method not found"; return; }
+        if (!shot) { state = "shot method not found"; Trace(state); return; }
         Trace("install: hooking shot");
         DobbyHook(*(void**)shot, (void*)hook_Shot, (void**)&old_Shot);
         if (!oWeaponry) state = "weapon fields not found";
