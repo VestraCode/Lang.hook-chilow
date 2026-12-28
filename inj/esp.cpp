@@ -1,6 +1,7 @@
 // Bot-only ESP and silent aim (both see only players that own a BotPlayerController) plus local player mods.
 // Resolved by name through the il2cpp API; the few RVAs below are verified against the binary before use.
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -36,7 +37,10 @@ namespace {
     constexpr size_t kOffHitDistance = 0x1C;        // RaycastHit.m_Distance
     constexpr uint32_t kReapplyMs = 500;            // not more often than this after the game drops tps
     constexpr float kWallGap = 0.30f;
-    constexpr uintptr_t kRvaCastHit = 0x48A2050;    // HitCaster.xnt<chn>(from, to, range, chn, shooter)
+    constexpr uintptr_t kRvaShot = 0x40A78B4;       // GunController.xqw: tells whether the binary matches the dump
+    constexpr uintptr_t kRvaCastChn = 0x48A2050;    // HitCaster.xnt<chn>(from, to, range, chn, shooter)
+    constexpr uintptr_t kRvaCastChs = 0x48A35BC;    // HitCaster.xnt<chs>(from, to, range, chs, shooter)
+    constexpr uintptr_t kRvaCastShort = 0x48A0728;  // HitCaster.xns<chn>(from, to, chn, shooter)
     constexpr int kWallPower = 10000;               // penetration power while our shot is processed
     constexpr size_t kOffRecoilMult = 0x180;        // GunController
     constexpr size_t kOffAccMult = 0x18C;           // GunController
@@ -694,31 +698,35 @@ namespace {
     int wallShots = 0;
     int penOriginal = -1;
 
-    // the hit cast: shows which values the game really uses
-    struct CastGun { void* damage; float a, b; int c; };     // HitCaster chn
+    // the hit cast: shows which values the game really uses, and lifts the power there too
+    struct CastGun { void* damage; float a, b; int c, d; };  // HitCaster chn (no d) / chs
     struct CastHit { uint64_t raw[6]; };                     // HitCaster cho, returned through x8
-    bool ownShot = false;
-    int casts = 0;
+    bool ownShot = false, dumpMatches = false;
+    int casts[3] = {};
     CastGun lastCast = {};
-    CastHit (*old_Cast)(Vector3, Vector3, float, CastGun*, int, void*);
-    CastHit hook_Cast(Vector3 from, Vector3 to, float range, CastGun* gun, int shooter, void* method) {
-        if (!ownShot || !gun) return old_Cast(from, to, range, gun, shooter, method);
-        CastGun copy = *gun;
+
+    CastGun Boost(int which, const CastGun* gun) {
+        CastGun copy = {};
+        memcpy(&copy, gun, which == 1 ? sizeof(CastGun) : offsetof(CastGun, d));
+        if (!ownShot) return copy;
         lastCast = copy;
-        casts++;
+        casts[which]++;
         if (cfg.wallShot && copy.c == penOriginal) copy.c = kWallPower;
-        return old_Cast(from, to, range, &copy, shooter, method);
+        return copy;
     }
 
-    // true if the code at [from, from + size) has a `bl target`
-    bool Calls(uintptr_t from, size_t size, uintptr_t target) {
-        for (uintptr_t at = from; at < from + size; at += 4) {
-            uint32_t insn = *(uint32_t*)at;
-            if ((insn >> 26) != 0x25) continue;
-            int64_t imm = (int64_t)((uint64_t)(insn & 0x03FFFFFF) << 38) >> 38;
-            if (at + imm * 4 == target) return true;
-        }
-        return false;
+    typedef CastHit (*CastFn)(Vector3, Vector3, float, CastGun*, int, void*);
+    CastFn old_Cast[2];
+    template <int N>
+    CastHit hook_Cast(Vector3 from, Vector3 to, float range, CastGun* gun, int shooter, void* method) {
+        CastGun copy = Boost(N, gun);
+        return old_Cast[N](from, to, range, &copy, shooter, method);
+    }
+
+    CastHit (*old_CastShort)(Vector3, Vector3, CastGun*, int, void*);
+    CastHit hook_CastShort(Vector3 from, Vector3 to, CastGun* gun, int shooter, void* method) {
+        CastGun copy = Boost(2, gun);
+        return old_CastShort(from, to, &copy, shooter, method);
     }
 
     struct Penetration {
@@ -822,9 +830,9 @@ namespace Esp {
     }
 
     void WallDebug(char* out, int size) {
-        snprintf(out, size, "power %s, flag %s, cast %s\nshots %d, casts %d, values %.2f %.2f %d (was %d)",
-                 oPenetration ? "ok" : "off", wallFlag ? "ok" : "off", old_Cast ? "ok" : "off",
-                 wallShots, casts, lastCast.a, lastCast.b, lastCast.c, penOriginal);
+        snprintf(out, size, "power %s, flag %s, dump %s\nshots %d, casts %d/%d/%d\nvalues %.2f %.2f %d %d (was %d)",
+                 oPenetration ? "ok" : "off", wallFlag ? "ok" : "off", dumpMatches ? "ok" : "differs",
+                 wallShots, casts[0], casts[1], casts[2], lastCast.a, lastCast.b, lastCast.c, lastCast.d, penOriginal);
     }
 
     std::vector<Bot> Snapshot() {
@@ -992,12 +1000,19 @@ namespace Esp {
         if (void* cheats = klass("WeaponCheatParameters"))
             if (void* getter = method(cheats, "bcha", 0)) {
                 uint32_t* code = *(uint32_t**)getter;
-                if (code[0] == 0x39405000) wallFlag = code;          // ldrb w0, [x0, #0x14]
+                char line[96];
+                snprintf(line, sizeof(line), "wallshot getter: %08x %08x %08x", code[0], code[1], code[2]);
+                Trace(line);
+                // ldrb wN, [x0, #0x14] ; ... ; ret
+                if ((code[0] & ~0x1Fu) == 0x39405000u && (code[1] == 0xD65F03C0u || code[2] == 0xD65F03C0u)) wallFlag = code;
             }
         if (void* shooter = klass("GunController"))
-            if (void* shot = method(shooter, "xqw", 3))
-                if (Calls(*(uintptr_t*)shot, 0x4A8, il2cppBase + kRvaCastHit))
-                    DobbyHook((void*)(il2cppBase + kRvaCastHit), (void*)hook_Cast, (void**)&old_Cast);
+            if (void* shot = method(shooter, "xqw", 3)) dumpMatches = *(uintptr_t*)shot == il2cppBase + kRvaShot;
+        if (dumpMatches) {
+            DobbyHook((void*)(il2cppBase + kRvaCastChn), (void*)hook_Cast<0>, (void**)&old_Cast[0]);
+            DobbyHook((void*)(il2cppBase + kRvaCastChs), (void*)hook_Cast<1>, (void**)&old_Cast[1]);
+            DobbyHook((void*)(il2cppBase + kRvaCastShort), (void*)hook_CastShort, (void**)&old_CastShort);
+        }
         void* mover = klass("bbb");
         void* air = mover ? method(mover, "ovv", 4) : nullptr;
         if (air && movement && off(movement, "cfvo", oMover) && mRight && mForward) {
