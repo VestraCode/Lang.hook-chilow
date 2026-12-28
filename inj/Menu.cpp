@@ -187,7 +187,7 @@ void Menu::Draw(float w, float h) {
             ImGui::Text("shots %d, redirected %d", Esp::ShotsSeen(), Esp::ShotsRedirected());
             ImGui::Separator();
             ImGui::Checkbox("wall shot", &cfg.wallShot);
-            char wall[64];
+            char wall[192];
             Esp::WallDebug(wall, sizeof(wall));
             ImGui::TextUnformatted(wall);
         }
